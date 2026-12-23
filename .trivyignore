@@ -1,0 +1,4 @@
+# glibc: buffer overflow when converting wide characters to CP1255 (yi_US locale).
+# Debian has no fix yet. The server binary imports neither the wide-character
+# conversion functions nor setlocale. Remove this once the base image has the fix.
+CVE-2026-146838
