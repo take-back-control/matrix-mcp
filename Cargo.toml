@@ -1,0 +1,204 @@
+[package]
+name = "matrix-mcp"
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Remote MCP server exposing Matrix to claude.ai"
+license = "MIT"
+repository = "https://github.com/take-back-control/matrix-mcp"
+homepage = "https://github.com/take-back-control/matrix-mcp"
+publish = false
+
+[dependencies]
+tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "rt", "signal", "net", "time"] }
+axum = "0.7"
+# `axum-extra` for typed Cookie / CookieJar extractors in the /setup web
+# flow. `Form` is also re-exported here in case we need it later.
+axum-extra = { version = "0.9", features = ["cookie"] }
+# PKCE: the `code_challenge` is `base64url(sha256(code_verifier))`. We use
+# the `URL_SAFE_NO_PAD` engine. SHA-256 already comes via `sha2`.
+base64 = "0.22"
+# Prometheus metrics: counters, histograms, gauges + a text encoder.
+# Exposed on a separate cluster-internal listener (port 9090) so the
+# public Service doesn't surface our metrics endpoint. Alloy scrapes
+# via the pod IP using prometheus.io/scrape annotations.
+# `default-features = false` drops the optional `protobuf` feature
+# (and with it the vulnerable protobuf 2.x dep — RUSTSEC-2024-0437).
+# We only emit the text format from TextEncoder, never the protobuf
+# wire format, so the feature is dead weight.
+prometheus = { version = "0.13", default-features = false }
+# Token-bucket rate limiting. Per-identity buckets keyed on
+# `sha256(bearer)[..16]` and on MAS `sub` (ULID). Read/write quotas are
+# configurable via env; defaults 60/min reads, 30/min writes.
+governor = "0.7"
+# `http` is re-exported by axum/rmcp but we use `http::request::Parts` directly
+# in the tool layer (rmcp injects it into `RequestContext.extensions`), so a
+# top-level dep keeps the import path stable.
+http = "1"
+tower-http = { version = "0.6", features = ["limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# OpenTelemetry tracing export. Wired via `tracing-opentelemetry`
+# as an additional Layer in `init_tracing()`. Active only when
+# `OTEL_EXPORTER_OTLP_ENDPOINT` is set — no-op / zero overhead otherwise.
+# NOTE: tracing-opentelemetry 0.33 requires opentelemetry 0.32 (off-by-one
+# version skew in the crate ecosystem — do not bump independently).
+tracing-opentelemetry = "0.33"
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+# HTTP client for talking to MAS. rustls-only — no system OpenSSL needed,
+# slimmer distroless image. JSON feature for ergonomic response parsing.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# SHA-256 of access tokens for cache keys — never store the raw token as a
+# hashmap key, even in-process, to reduce blast radius of a memory dump.
+sha2 = "0.11.1"
+# Constant-time string comparison for auth headers, kept simple by leaning on
+# subtle's idioms. Used by the bearer extractor.
+subtle = "2.6"
+# Generates PKCE verifiers, OAuth state, device ids and Matrix transaction ids.
+# Must stay a cryptographically secure generator.
+rand = "0.8"
+# Official MCP Rust SDK. `transport-streamable-http-server` umbrella enables
+# session manager + http transport + worker bits we need to mount the service
+# via `axum::Router::nest_service("/mcp", ...)`.
+rmcp = { version = "3.9", features = ["transport-streamable-http-server"] }
+# rmcp's `SessionStore` trait (durable MCP sessions, see `session_store.rs`)
+# is declared with `#[async_trait::async_trait]`, so implementing it requires
+# the same macro. Already in the tree via rmcp; named here for the import path.
+async-trait = "0.1"
+# `futures` is a transitive dep (via rmcp); listed here explicitly so
+# `session.rs` can name the `Stream` trait in its `SessionManager` impl for
+# `CappedSessionManager`.  `default-features = false` avoids pulling in the
+# async executor and other unused features.
+futures = { version = "0.3", default-features = false }
+# Matrix client SDK. We pull in just the pieces needed for E2EE-aware
+# tools: vodozemac (olm/megolm) via `e2e-encryption`, the encrypted
+# on-disk SQLite store via `sqlite`, and markdown rendering for outgoing
+# message bodies. Default features are off so we don't drag in SSO
+# redirects (we authenticate via OAuth bearer), automatic room-key
+# forwarding, qrcode, or other unneeded surface.
+matrix-sdk = { version = "0.20.1", default-features = false, features = [
+    "e2e-encryption",
+    "sqlite",
+    # The SDK's HTTP client is reqwest 0.13 with `rustls-no-provider`
+    # from 0.19 on; this feature is what gives it a crypto provider.
+    # Without it `reqwest::ClientBuilder::build` reaches
+    # `panic!("No provider set")` on the first `Client::build`, which
+    # the release profile's `panic = "abort"` turns into a pod exit.
+    # 0.17 enabled reqwest's aws-lc-rs provider unconditionally, so
+    # this keeps TLS exactly as it was. Pinned by
+    # `matrix_client::tests::an_https_homeserver_client_builds`.
+    "rustls-aws-lc-rs",
+    # `bundled-sqlite` statically links sqlite into the binary. The
+    # distroless `cc-debian13:nonroot` runtime doesn't ship
+    # libsqlite3.so.0, and adding it would mean switching to a fatter
+    # base image. Bundling adds ~700 KiB and one extra compile of
+    # sqlite (already cached after the first build), which is a fine
+    # trade for keeping the runtime image at ~25 MiB.
+    "bundled-sqlite",
+    "markdown",
+] }
+# Read-only inspection of an existing crypto store's Olm account (which
+# user/device it belongs to) *before* a client is built on it, so a token
+# for one device is never handed a store holding another device's keys.
+# Same version matrix-sdk already resolves; no new crate in the tree.
+matrix-sdk-crypto = { version = "0.20.1", default-features = false }
+# `ruma-events` types we pull off the SDK's room timelines (e.g.
+# `RoomMessageEventContent` for sending m.text bodies). Pinned to the
+# same Matrix-spec generation as matrix-sdk 0.20. 0.18 is the API line
+# matrix-sdk 0.20 re-exports under `matrix_sdk::ruma::*`.
+ruma = { version = "0.18", features = [
+    "client-api-c",
+    "html",
+    # Adds typed `voice` and `audio` (MSC1767) fields on
+    # `AudioMessageEventContent`, used by `send_voice_message` so
+    # Element renders an outgoing m.audio as a voice memo (waveform
+    # bubble) instead of a generic audio attachment.
+    "unstable-msc3245-v1-compat",
+] }
+# HKDF for deriving the per-user store-cipher key from the shared pepper.
+# `salt = mxid`, `ikm = pepper`, `info = "matrix-mcp-store-cipher v1"`.
+hkdf = "0.13"
+# Hex-encoding the SHA-256 of the mxid for the on-disk store directory
+# name (avoid putting raw `@user:host` chars on the filesystem).
+hex = "0.4"
+# MIME type parsing for upload content-type validation. `mime` is already
+# a transitive dep (reqwest + matrix-sdk pull it in), so this just makes
+# the dependency explicit and keeps the import path stable.
+mime = "0.3"
+# libopus bindings for transcoding Chatterbox's WAV output into the
+# Ogg/Opus that Element renders as a voice-memo bubble. `opus` 0.4 pulls
+# `opusic-sys`, which builds libopus statically from C source with CMake
+# at build time, so the distroless runtime image needs no extra system
+# libraries. 0.3 pulled `audiopus_sys` instead, which is unmaintained
+# (RUSTSEC-2026-0150) and linked dynamically unless `OPUS_STATIC=1`.
+opus = "0.4"
+# Verdict matching on the permission-relay inbound path. The pattern is
+# `^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$`, copied verbatim from Claude Code's
+# channel reference so a reviewer can diff the two strings; a hand-rolled
+# matcher would have to be re-read against the docs instead. Already in the
+# tree transitively, so naming it here adds no compilation.
+regex = "1"
+# Ogg container packetizer for wrapping the raw Opus frames into the
+# RFC 7845 OggOpus stream layout (OpusHead + OpusTags + audio pages).
+ogg = "0.9"
+
+# Global allocator. glibc malloc keeps freed memory in per-thread arenas;
+# jemalloc returns it. `tikv-jemalloc-ctl` reports allocated and resident bytes
+# on /metrics, which separates a leak from allocator overhead.
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+
+[dev-dependencies]
+# Mock HTTP server for MAS introspection tests. Used by `cargo test` only;
+# never linked into the release binary.
+wiremock = "0.6"
+# Per-test temporary directories for tests that exercise on-disk PVC layout
+# (device_identity persistence, store dir creation). `TempDir` cleans up on
+# drop, keeping tests hermetic.
+tempfile = "3"
+# `ServiceExt::oneshot` drives the router in tests.
+tower = "0.5"
+
+[profile.release]
+# Optimise for binary size + decent perf; we're an HTTP server, not a CPU
+# crucher. Slimmer binaries → smaller container images, faster cold starts.
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+
+[lints.clippy]
+# Reasonable defaults; tighten as the codebase grows.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+unimplemented = "warn"
+todo = "warn"
+# Acceptable in pragma-heavy code:
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Opening a store runs PBKDF2, which takes seconds without optimisation and
+# makes tests that open several stores run into the store lock limit.
+[profile.dev.package]
+pbkdf2.opt-level = 3
+hmac.opt-level = 3
+sha2.opt-level = 3
+digest.opt-level = 3

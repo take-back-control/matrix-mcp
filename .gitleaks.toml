@@ -1,0 +1,12 @@
+# gitleaks configuration for ci.yml's "Secret scan": the default rules, plus
+# path allowlists for made-up test fixtures.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up test fixtures: key derivation vectors and a store written by matrix-sdk 0.17"
+paths = [
+  '''(^|/)tests/fixtures/derivation-vectors\.json$''',
+  '''(^|/)tests/fixtures/sdk-0\.17-store/manifest\.json$''',
+]

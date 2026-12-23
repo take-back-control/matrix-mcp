@@ -1,0 +1,322 @@
+//! Generates `tests/fixtures/sdk-0.17-store/` with matrix-sdk **0.17.0**.
+//!
+//! Built against the `Cargo.lock` of matrix-mcp at 1f95788 (matrix-sdk,
+//! matrix-sdk-crypto, matrix-sdk-sqlite 0.17.0), so the databases are what
+//! the production release writes. Kept beside the fixture for provenance; it
+//! is not compiled by matrix-mcp, whose SDK has moved on.
+//!
+//! Usage: `cargo run -- <out-dir>` (the directory must not exist).
+//!
+//! Layout written, mirroring a real store root:
+//!
+//! ```text
+//! <out>/manifest.json
+//! <out>/store/<sha256(mxid)[..32]>/          legacy store owned by HONOKA:
+//!     client-built (state, event cache, media, crypto DBs), then an Olm
+//!     session with a peer device, the peer's Megolm room key received over
+//!     it, HONOKA's own outbound Megolm session, and one ciphertext each.
+//! <out>/store/devices/<device hash>/          LUCY's per-device store,
+//!     client-built, device-bound cipher.
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use hkdf::Hkdf;
+use matrix_sdk::authentication::SessionTokens;
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::store::RoomLoadSettings;
+use matrix_sdk::{Client, SessionMeta};
+use matrix_sdk_crypto::types::requests::AnyOutgoingRequest;
+use matrix_sdk_crypto::{
+    DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, OlmMachine, TrustRequirement,
+};
+use ruma::api::client::keys::{claim_keys, get_keys, upload_keys};
+use ruma::events::AnyToDeviceEvent;
+use ruma::serde::Raw;
+use ruma::{OwnedDeviceId, OwnedUserId, UserId, room_id};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+const PEPPER: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const MXID: &str = "@julian:example.org";
+const HONOKA: &str = "HERMESHONOKA-MCP01";
+const LUCY: &str = "HERMESLUCY-MCP01";
+const PEER: &str = "@peer:example.org";
+const PEER_DEVICE: &str = "PEERDEVICE";
+
+fn mxid_dir_name(mxid: &str) -> String {
+    hex::encode(&Sha256::digest(mxid.as_bytes())[..16])
+}
+
+fn device_dir_name(mxid: &str, device: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"matrix-mcp device store v1\n");
+    h.update(mxid.as_bytes());
+    h.update(b"\n");
+    h.update(device.as_bytes());
+    hex::encode(&h.finalize()[..16])
+}
+
+fn legacy_passphrase(pepper: &str, mxid: &str) -> String {
+    let hk = Hkdf::<Sha256>::new(Some(mxid.as_bytes()), pepper.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(b"matrix-mcp-store-cipher v1", &mut okm).unwrap();
+    hex::encode(okm)
+}
+
+fn device_passphrase(pepper: &str, mxid: &str, device: &str) -> String {
+    let hk = Hkdf::<Sha256>::new(Some(mxid.as_bytes()), pepper.as_bytes());
+    let mut info = b"matrix-mcp-store-cipher v2 device\n".to_vec();
+    info.extend_from_slice(device.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(&info, &mut okm).unwrap();
+    hex::encode(okm)
+}
+
+/// What matrix-mcp's `build_cached` does on 0.17: build on the sqlite store,
+/// `restore_session`, which mints the account. Returns (ed25519, curve25519).
+async fn client_store(dir: &Path, passphrase: &str, device: &str) -> (String, String) {
+    std::fs::create_dir_all(dir).unwrap();
+    let client = Client::builder()
+        .homeserver_url("http://127.0.0.1:9")
+        .sqlite_store(dir, Some(passphrase))
+        .build()
+        .await
+        .unwrap();
+    client
+        .matrix_auth()
+        .restore_session(
+            MatrixSession {
+                meta: SessionMeta {
+                    user_id: UserId::parse(MXID).unwrap(),
+                    device_id: device.into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "fixture".to_owned(),
+                    refresh_token: None,
+                },
+            },
+            RoomLoadSettings::default(),
+        )
+        .await
+        .unwrap();
+    let ed = client.encryption().ed25519_key().await.unwrap();
+    let curve = client.encryption().curve25519_key().await.unwrap().to_base64();
+    (ed, curve)
+}
+
+fn untrusted() -> DecryptionSettings {
+    DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    }
+}
+
+fn encrypted_event(event_id: &str, sender: &str, ts: u64, content: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "type": "m.room.encrypted",
+        "event_id": event_id,
+        "sender": sender,
+        "origin_server_ts": ts,
+        "content": content,
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    let out = PathBuf::from(std::env::args().nth(1).expect("usage: gen017 <out-dir>"));
+    assert!(!out.exists(), "{} exists", out.display());
+    let store_root = out.join("store");
+    let legacy = store_root.join(mxid_dir_name(MXID));
+    let lucy_dir = store_root.join("devices").join(device_dir_name(MXID, LUCY));
+    let legacy_pass = legacy_passphrase(PEPPER, MXID);
+    let lucy_pass = device_passphrase(PEPPER, MXID, LUCY);
+    let room = room_id!("!history:example.org");
+    let user: OwnedUserId = UserId::parse(MXID).unwrap();
+
+    let (honoka_ed, honoka_curve) = client_store(&legacy, &legacy_pass, HONOKA).await;
+    let (lucy_ed, lucy_curve) = client_store(&lucy_dir, &lucy_pass, LUCY).await;
+
+    // HONOKA's account as the crypto layer sees it, on the same database.
+    let store = matrix_sdk::SqliteCryptoStore::open(&legacy, Some(&legacy_pass)).await.unwrap();
+    let honoka = OlmMachine::with_store(&user, HONOKA.into(), store, None).await.unwrap();
+    assert_eq!(honoka.identity_keys().ed25519.to_base64(), honoka_ed);
+
+    // 1. HONOKA publishes device keys and one-time keys.
+    let mut device_keys = None;
+    let mut one_time_keys = BTreeMap::new();
+    for req in honoka.outgoing_requests().await.unwrap() {
+        if let AnyOutgoingRequest::KeysUpload(up) = req.request() {
+            device_keys = up.device_keys.clone();
+            one_time_keys = up.one_time_keys.clone();
+            let counts = BTreeMap::from([(
+                ruma::OneTimeKeyAlgorithm::SignedCurve25519,
+                ruma::UInt::try_from(up.one_time_keys.len()).unwrap(),
+            )]);
+            honoka
+                .mark_request_as_sent(req.request_id(), &upload_keys::v3::Response::new(counts))
+                .await
+                .unwrap();
+        }
+    }
+    let device_keys = device_keys.expect("no device keys in the initial upload");
+    let (otk_id, otk) = one_time_keys.into_iter().next().expect("no one-time keys uploaded");
+
+    // 2. The peer learns HONOKA's device and claims a one-time key.
+    let peer_user: OwnedUserId = UserId::parse(PEER).unwrap();
+    let peer = OlmMachine::new(&peer_user, PEER_DEVICE.into()).await;
+    peer.update_tracked_users([user.as_ref()]).await.unwrap();
+    for req in peer.outgoing_requests().await.unwrap() {
+        match req.request() {
+            AnyOutgoingRequest::KeysQuery(_) => {
+                let mut resp = get_keys::v3::Response::new();
+                resp.device_keys = BTreeMap::from([(
+                    user.clone(),
+                    BTreeMap::from([(OwnedDeviceId::from(HONOKA), device_keys.clone())]),
+                )]);
+                peer.mark_request_as_sent(req.request_id(), &resp).await.unwrap();
+            }
+            AnyOutgoingRequest::KeysUpload(up) => {
+                let counts = BTreeMap::from([(
+                    ruma::OneTimeKeyAlgorithm::SignedCurve25519,
+                    ruma::UInt::try_from(up.one_time_keys.len()).unwrap(),
+                )]);
+                peer.mark_request_as_sent(req.request_id(), &upload_keys::v3::Response::new(counts))
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    let (txn, _claim) = peer
+        .get_missing_sessions([user.as_ref()].into_iter())
+        .await
+        .unwrap()
+        .expect("peer should need an Olm session with HONOKA");
+    let claim = claim_keys::v3::Response::new(BTreeMap::from([(
+        user.clone(),
+        BTreeMap::from([(OwnedDeviceId::from(HONOKA), BTreeMap::from([(otk_id, otk)]))]),
+    )]));
+    peer.mark_request_as_sent(&txn, &claim).await.unwrap();
+
+    // 3. The peer shares its room key with HONOKA over Olm; HONOKA receives it
+    //    the way a sync would deliver it, which creates the inbound Olm
+    //    session and the inbound Megolm session in the legacy store.
+    let shares = peer
+        .share_room_key(room, [user.as_ref()].into_iter(), EncryptionSettings::default())
+        .await
+        .unwrap();
+    let mut to_device: Vec<Raw<AnyToDeviceEvent>> = Vec::new();
+    for share in &shares {
+        for (u, devices) in &share.messages {
+            for content in devices.values() {
+                assert_eq!(u, &user);
+                let ev = json!({
+                    "sender": PEER,
+                    "type": share.event_type.to_string(),
+                    "content": content,
+                });
+                to_device.push(Raw::new(&ev).unwrap().cast_unchecked());
+            }
+        }
+    }
+    assert_eq!(to_device.len(), 1, "expected exactly one room-key message for HONOKA");
+    let (_, room_keys) = honoka
+        .receive_sync_changes(
+            EncryptionSyncChanges {
+                to_device_events: to_device,
+                changed_devices: &Default::default(),
+                one_time_keys_counts: &Default::default(),
+                unused_fallback_keys: None,
+                next_batch_token: None,
+            },
+            &untrusted(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(room_keys.len(), 1, "HONOKA did not receive the peer's room key");
+    let peer_session_id = room_keys[0].session_id.clone();
+
+    let peer_body = "history from the peer, encrypted by matrix-sdk 0.17";
+    let peer_ct = peer
+        .encrypt_room_event_raw(
+            room,
+            "m.room.message",
+            &Raw::new(&json!({ "msgtype": "m.text", "body": peer_body })).unwrap().cast_unchecked(),
+        )
+        .await
+        .unwrap();
+    let peer_event = encrypted_event(
+        "$peerhistory:example.org",
+        PEER,
+        1_700_000_000_000,
+        &serde_json::to_value(&peer_ct.content).unwrap(),
+    );
+
+    // 4. HONOKA's own outbound Megolm session and a message it sent.
+    honoka
+        .share_room_key(room, std::iter::empty(), EncryptionSettings::default())
+        .await
+        .unwrap();
+    let own_body = "history from HONOKA itself, encrypted by matrix-sdk 0.17";
+    let own_ct = honoka
+        .encrypt_room_event_raw(
+            room,
+            "m.room.message",
+            &Raw::new(&json!({ "msgtype": "m.text", "body": own_body })).unwrap().cast_unchecked(),
+        )
+        .await
+        .unwrap();
+    let own_session_id = own_ct.encryption_info.session_id().unwrap().to_owned();
+    let own_event = encrypted_event(
+        "$ownhistory:example.org",
+        MXID,
+        1_700_000_001_000,
+        &serde_json::to_value(&own_ct.content).unwrap(),
+    );
+
+    // Both decrypt on 0.17 before anything is written out.
+    for (ev, body) in [(&peer_event, peer_body), (&own_event, own_body)] {
+        let d = honoka
+            .decrypt_room_event(&Raw::new(ev).unwrap().cast_unchecked(), room, &untrusted())
+            .await
+            .unwrap();
+        let v: serde_json::Value = d.event.deserialize_as_unchecked().unwrap();
+        assert_eq!(v["content"]["body"], body);
+    }
+
+    let peer_curve = peer.identity_keys().curve25519.to_base64();
+    drop(honoka);
+    drop(peer);
+
+    let manifest = json!({
+        "generated_by": "matrix-sdk 0.17.0 / matrix-sdk-crypto 0.17.0 / matrix-sdk-sqlite 0.17.0",
+        "pepper": PEPPER,
+        "mxid": MXID,
+        "room_id": room.as_str(),
+        "legacy": {
+            "dir": format!("store/{}", mxid_dir_name(MXID)),
+            "device": HONOKA,
+            "ed25519": honoka_ed,
+            "curve25519": honoka_curve,
+            "megolm_session_ids": [peer_session_id, own_session_id],
+        },
+        "device_store": {
+            "dir": format!("store/devices/{}", device_dir_name(MXID, LUCY)),
+            "device": LUCY,
+            "ed25519": lucy_ed,
+            "curve25519": lucy_curve,
+        },
+        "peer": { "user": PEER, "device": PEER_DEVICE, "curve25519": peer_curve },
+        "events": [
+            { "event": peer_event, "body": peer_body },
+            { "event": own_event, "body": own_body },
+        ],
+    });
+    std::fs::write(
+        out.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+    )
+    .unwrap();
+    println!("wrote {}", out.display());
+}

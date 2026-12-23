@@ -1,0 +1,61 @@
+{
+  "device_store": {
+    "curve25519": "WiJOz+fuH6qIastG6BOPfyCBGrORoiAEjfoaAlM5inw",
+    "device": "HERMESLUCY-MCP01",
+    "dir": "store/devices/3d0a52a5c494b3824c260d37535da890",
+    "ed25519": "PkcZMZe5flNcSoxGHmy8NJ5+wkukScsT8QUA56R6o4k"
+  },
+  "events": [
+    {
+      "body": "history from the peer, encrypted by matrix-sdk 0.17",
+      "event": {
+        "content": {
+          "algorithm": "m.megolm.v1.aes-sha2",
+          "ciphertext": "AwgAEqABda+LQaR8UhGudk/9OXq/UBcY+Q1q1lYIstyVOfRhZrcUXkH0ZuskwrX8rGt0YCAKYIqLOB8Zb6kc3Lls1vpX9Q28lgTl8z/h1fptj0abJ0THOcCCQUEePfd18xoffu4SiJYJgWd4313NVMfSvIF+lDWIwsKVXFExLRy+KqQhDWb6jQjn09JfGlLfnZksHd7Z9gbNSarwYDxKXvskZ1kAoVtYVVrglryBk+I/UoCMwgY5PIbb/53AfGEQu2WXrVRecRAfl0QkxnBN8n8A6WWyLbi/idNjxrXwYSn1Ue0ijHZnvfR4nvsADw",
+          "device_id": "PEERDEVICE",
+          "sender_key": "2yE818JnL4Ux1NMiAfNcogmhyZ3ZfR2UlWGXOtbVA2U",
+          "session_id": "vEk0z+clIFqurgrTc5XS5hKjimFH0nh1+0KHCx+DH80"
+        },
+        "event_id": "$peerhistory:example.org",
+        "origin_server_ts": 1700000000000,
+        "sender": "@peer:example.org",
+        "type": "m.room.encrypted"
+      }
+    },
+    {
+      "body": "history from HONOKA itself, encrypted by matrix-sdk 0.17",
+      "event": {
+        "content": {
+          "algorithm": "m.megolm.v1.aes-sha2",
+          "ciphertext": "AwgAEqABfhjFr2qPSrT0YvhgU4TWwA8YtxVe0potZFcfjl6DB8o+/wVrWgDqONwGPTXWIQjL8UXHZrkvyEY1DllPTC+bJ+ApuTcKV18B+iRb2+aVgXzOwE2HkOpbfyV4vje+bZRpJnZNRhghlSGchH0+RihOrLaHOojdya6a8st/6HrX9vZKChTTi4Inn9faJoPDKxxHxtvegwNdxsrTpO876Ha7GhLtL65xBu0Q+T8IrnT+voIieTByLZ/vAv7MfP8s+NiBKHH3KFrIfZglkL+xCeq1XS9CedGwFiPuv8FWy1v3mrazE9mTXC6oDw",
+          "device_id": "HERMESHONOKA-MCP01",
+          "sender_key": "WG4P9VwVCk/lXPcsRpY9rjB7GiH+8qI/TEJ7NmYrEjw",
+          "session_id": "2NCkxm9yy+gzxzbnbR1M4NQsADdMLGMtQSdEc1ehZjs"
+        },
+        "event_id": "$ownhistory:example.org",
+        "origin_server_ts": 1700000001000,
+        "sender": "@julian:example.org",
+        "type": "m.room.encrypted"
+      }
+    }
+  ],
+  "generated_by": "matrix-sdk 0.17.0 / matrix-sdk-crypto 0.17.0 / matrix-sdk-sqlite 0.17.0",
+  "legacy": {
+    "curve25519": "WG4P9VwVCk/lXPcsRpY9rjB7GiH+8qI/TEJ7NmYrEjw",
+    "device": "HERMESHONOKA-MCP01",
+    "dir": "store/74a0c8afdea77efbe3b4f0d332c6dd03",
+    "ed25519": "mp8uSPNPNhG4CXNui1WH76rjj66u50Y0yfZumIbFKvE",
+    "megolm_session_ids": [
+      "vEk0z+clIFqurgrTc5XS5hKjimFH0nh1+0KHCx+DH80",
+      "2NCkxm9yy+gzxzbnbR1M4NQsADdMLGMtQSdEc1ehZjs"
+    ]
+  },
+  "mxid": "@julian:example.org",
+  "peer": {
+    "curve25519": "2yE818JnL4Ux1NMiAfNcogmhyZ3ZfR2UlWGXOtbVA2U",
+    "device": "PEERDEVICE",
+    "user": "@peer:example.org"
+  },
+  "pepper": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+  "room_id": "!history:example.org"
+}

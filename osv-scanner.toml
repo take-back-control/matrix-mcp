@@ -1,0 +1,14 @@
+# osv-scanner reads this file from the lockfile's directory. It reports every
+# unmaintained crate in Cargo.lock; deny.toml reports only direct dependencies.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained, no patched version"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0388"
+reason = "derivative is unmaintained; only used by wasm32 matrix-sdk-indexeddb, not compiled"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste is unmaintained; build-time macro via tikv-jemalloc-ctl"

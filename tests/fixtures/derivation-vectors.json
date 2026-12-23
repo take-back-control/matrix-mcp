@@ -1,0 +1,52 @@
+[
+  {
+    "pepper": "fixture-pepper",
+    "mxid": "@fixture:example.test",
+    "device": "FIXTURE-01",
+    "legacy": "da44404255e8d2ab24fac15cfcfd0b56818f34aa53c1cae5c7b5fc3c3facdab0",
+    "device_key": "2ea5ee02cbdb90404985932b17724109e4328d1eff18e7922663b85df94dec0d",
+    "recovery": "6d86736d6142f2d880f90a5c5e5da5ad3f1ab21e309cd75a57eab173f4e6561a",
+    "legacy_dir": "523e6e43df931bf6e6c62feeb5e95e1e",
+    "device_dir": "908376941e9d6e1c7a70a553cd227226"
+  },
+  {
+    "pepper": "",
+    "mxid": "@empty:example.test",
+    "device": "EMPTY",
+    "legacy": "84f793a2580f1340820af966278a53e38e5a781e8b62601fbdb7427d8cc03070",
+    "device_key": "81ab51ffdc211b40816a731d233ffde52baf2b900125d4c1e3ae8bb1a363ccd7",
+    "recovery": "8918df526a20299771fe04a64ff809e2b749cb538319e4b61069b54016af7f55",
+    "legacy_dir": "f9ee4c77143de45bde2210db44757ce6",
+    "device_dir": "428403e7450712e606463c4b54934ac7"
+  },
+  {
+    "pepper": "synthetic-\ud83e\uddea-pepper",
+    "mxid": "@unicode:example.test",
+    "device": "DEVICE_~.9",
+    "legacy": "28806ac0bb0163d3a02cf1c122fef39566a94e59bbbfd4bb39a8020594a3492b",
+    "device_key": "fa7e3f17d7cdf815cd39626f1eec2c4fc3b1d9f288a45e4873983cb2a18d71ac",
+    "recovery": "fdbd830e033e62b122318d2d169162e73b6f4b5982bcce256fa4524be82d6746",
+    "legacy_dir": "ef036ac61aa9293ca233543cb9c897c3",
+    "device_dir": "2f9414ad2e2650676ab2487045d7e02c"
+  },
+  {
+    "pepper": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+    "mxid": "@block:example.test",
+    "device": "BLOCK64",
+    "legacy": "5d14ac122d63d3d077d647a6cc8cd9b3f89543fe4b94d788f4de085be7d2fe9e",
+    "device_key": "3439fb0b97417b871b63d267f610ca28dfb2910b90be4b31c069c4bb23c73a0a",
+    "recovery": "d8c8561de86099618cf63ed5230998e9ab0f8bb16a9fc81b7c3a807d8f7d8491",
+    "legacy_dir": "9a27cff89b9145c315a17e39ebdc1c2d",
+    "device_dir": "c920a8c484ea548ce7caa822ba0e1352"
+  },
+  {
+    "pepper": "synthetic-long-salt-fixture",
+    "mxid": "@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:example.test",
+    "device": "LONG-SALT",
+    "legacy": "edfafa7697e6ce6762cc6453cdc3cc660bf7c9b8bf7747deba13dd6d0af1e00b",
+    "device_key": "7838125410ffb6b6427707601348642046f75b8912dae0cf384896c67ffb6b34",
+    "recovery": "8e8f6dc37abd9ca47ea521df3fcd728975bc1173b6d9be389a9741930478fad3",
+    "legacy_dir": "a3b68ea74d18bde85f10b7b1b48382bf",
+    "device_dir": "d4e53c65d6db1a98fc5ebf1cbcf16fa6"
+  }
+]

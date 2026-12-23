@@ -1,0 +1,7 @@
+# Build context: the Dockerfile copies only what it names; keep the rest out.
+.git
+.github
+target
+.env
+.env.*
+*.log
