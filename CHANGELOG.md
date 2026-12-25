@@ -4,7 +4,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
-## [Unreleased]
+## [0.12.0] - 2026-12-25
 
 ### Before you upgrade
 

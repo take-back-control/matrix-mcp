@@ -21,7 +21,7 @@
 
 services:
   matrix-mcp:
-    image: ghcr.io/take-back-control/matrix-mcp:0.11.0
+    image: ghcr.io/take-back-control/matrix-mcp:0.12.0
     restart: unless-stopped
     environment:
       # The fully-qualified URL claude.ai will use to reach this

@@ -59,7 +59,7 @@ Do not lose it – losing the pepper destroys all user key stores.
 # docker-compose.yml
 services:
   matrix-mcp:
-    image: ghcr.io/take-back-control/matrix-mcp:0.11.0
+    image: ghcr.io/take-back-control/matrix-mcp:0.12.0
     ports:
       - "3000:3000"
     volumes:
@@ -156,7 +156,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: ghcr.io/take-back-control/matrix-mcp:0.11.0
+          image: ghcr.io/take-back-control/matrix-mcp:0.12.0
           ports:
             - containerPort: 3000
           securityContext:
