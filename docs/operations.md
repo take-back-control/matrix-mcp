@@ -87,8 +87,10 @@ all tokens suddenly have `aud`, indicating a MAS behaviour change).
 MAS sometimes omits `device_id` from the introspection response even with
 `X-MAS-Supports-Device-Id: 1`. matrix-mcp falls back to parsing it from
 the scope string (`urn:matrix:client:device:<id>`). If both are missing,
-`device_id` is `null` in `whoami` – verify_status will still work because
-Synapse assigns the device on first use.
+`device_id` is `null` in `whoami`, and every tool except `whoami` and
+`read_room_verification_state` fails with `OAuth token has no device_id`. The
+client has to request the device scope that
+`/.well-known/oauth-protected-resource` lists; reconnect it.
 
 Check the raw introspection response by temporarily adding a debug log,
 or by calling the MAS introspect endpoint directly:

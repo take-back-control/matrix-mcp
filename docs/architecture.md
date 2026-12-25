@@ -126,6 +126,7 @@ MatrixClientCache::for_user()
           sync_once().await
             → ok  : reset backoff
             → err : exponential backoff, warn log
+            → token rejected : end, remove the client from the cache
         }
 ```
 

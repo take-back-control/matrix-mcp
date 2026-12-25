@@ -2014,6 +2014,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "opus",
+ "percent-encoding",
  "prometheus",
  "rand 0.8.6",
  "regex",

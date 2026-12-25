@@ -56,8 +56,9 @@ tool call built, and returns HTTP 428 when there is none.
    → paste your Secret Storage recovery key → submit.
 4. Page reads ✓ Unlocked. Done.
 
-If step 3 returns HTTP 428 ("matrix-mcp's Matrix client isn't built
-yet for your account"), go do step 2 first.
+If step 3 returns HTTP 428 ("matrix-mcp has no active Matrix session for your
+account"), go do step 2 first. This also happens after a server restart, or when
+the session has expired since the last tool call.
 
 ## Auto-rotating device id
 

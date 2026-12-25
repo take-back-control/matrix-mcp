@@ -42,6 +42,8 @@ To unlock E2EE:
 
 1. Open `https://<your-matrix-mcp-host>/setup` in a browser.
 2. Click "Sign in" – you're redirected to your MAS host.
+   If the page then says that there is no active session, call `verify_status`
+   again and reload it.
 3. After signing in, you're redirected back to the recovery key form.
 4. Paste your Matrix Secret Storage recovery key (the 48-character
    string starting with `Esso…` that Element X showed you when you first

@@ -110,8 +110,10 @@ NetworkPolicy in front if you need one.
 
 ### Audit logging
 
-- Every tool call: timestamp, MXID, tool name, room_id, token hash,
-  outcome, latency, error class.
+- Every tool call: timestamp, MXID, tool name, room_id, outcome, latency,
+  error class.
+- Every token introspection: MXID, outcome and the first 16 hex characters of
+  the token's SHA-256.
 - **Never logged:** message bodies, recovery keys, bearer tokens, room content.
 - Written to stdout with the other log lines.
 

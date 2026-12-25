@@ -4,6 +4,32 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
+## [Unreleased]
+
+### Before you upgrade
+
+- On Kubernetes, set `strategy: Recreate` on the Deployment. The default starts the new pod before the old one stops, and two pods on one store damage its encryption keys. The manifest in the installation guide lacked this.
+- One account can have 16 devices connected at once. A call for a further device is refused.
+
+### Fixed
+
+- The installation guide shows a valid MAS client entry. MAS does not start with the client id `matrix-mcp` that it named before.
+- The server frees the memory of a user or device whose token has expired. Before, it kept it until the next restart.
+- A `/channel` session is told when its token is no longer accepted. Before, it went silent. The channel guide says which token to use.
+- `/setup` asks for a tool call before it shows the recovery key form when no session is active. Before, it took the key and then refused it.
+- `/setup` asks for a tool call when the session has expired, and for a new connector only if that fails. When the homeserver does not answer, the page says so.
+- `/setup` error pages say that the recovery key is sent to matrix-mcp. Before, they said that it stays in the browser.
+- `send_video` and `send_audio` send a caption together with the file name. Before, clients showed the caption as the file name.
+- File names taken from a URL are decoded, so `My%20Report.pdf` arrives as `My Report.pdf`.
+- `list_threads_in_room` and `get_space_hierarchy` take their page token as `from`, so all threads and rooms can be read.
+- A long `send_tts_voice_message` no longer holds up other requests while the speech is encoded.
+- The last traces are exported when the server stops.
+
+### Changed
+
+- The first call after a token refresh is faster.
+- The rate limiter forgets tokens that are no longer used.
+
 ## [0.11.0] - 2026-12-23
 
 Initial public release. The entries below are for installations that ran an earlier build.

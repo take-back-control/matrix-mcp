@@ -118,7 +118,9 @@ async fn main() -> Result<()> {
     // listener — adding auth would require Alloy reconfiguration.
     let metrics_listener = TcpListener::bind(metrics_bind_addr).await?;
     info!(%metrics_bind_addr, "matrix-mcp metrics listening (internal)");
-    serve(listener, app, metrics_listener).await
+    let served = serve(listener, app, metrics_listener).await;
+    telemetry::shutdown().await;
+    served
 }
 
 /// Serves until SIGTERM or SIGINT, then lets running requests finish for up
@@ -1469,6 +1471,16 @@ mod tests {
                 format!("/_matrix/client/v1/rooms/{ROOM}/relations/$root/m.thread"),
                 json!({"chunk": [], "next_batch": "older"}),
             ),
+            (
+                "GET",
+                format!("/_matrix/client/v1/rooms/{ROOM}/threads"),
+                json!({"chunk": [], "next_batch": "older-threads"}),
+            ),
+            (
+                "GET",
+                format!("/_matrix/client/v1/rooms/{ROOM}/hierarchy"),
+                json!({"rooms": [], "next_batch": "more-rooms"}),
+            ),
             ("GET", pins.clone(), json!({"pinned": ["$other"]})),
             (
                 "PUT",
@@ -1512,6 +1524,14 @@ mod tests {
         .await;
         assert_eq!(thread["end_token"], "older", "{thread}");
         assert!(requested("from=newer").await);
+        for (tool, token, next) in [
+            ("list_threads_in_room", "prev_batch_token", "older-threads"),
+            ("get_space_hierarchy", "next_batch_token", "more-rooms"),
+        ] {
+            let page = call(tool, json!({"room_id": ROOM, "from": tool})).await;
+            assert_eq!(page[token], next, "{page}");
+            assert!(requested(&format!("from={tool}")).await, "{tool}");
+        }
 
         let receipts = call(
             "get_user_receipts",

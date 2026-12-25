@@ -107,6 +107,9 @@ docker run --rm -p 3000:3000 --env-file .env \
   ghcr.io/take-back-control/matrix-mcp:latest
 ```
 
+The image is built for `linux/amd64` only. On an ARM host build it yourself first:
+`docker build -t matrix-mcp https://github.com/take-back-control/matrix-mcp.git`.
+
 [`.env.example`](.env.example) lists every variable; copy it to `.env` and fill it in first.
 
 Then add `https://<your-host>/mcp` as a remote MCP server in your client, ask it
@@ -148,8 +151,11 @@ token introspection (RFC 7662), using the client id and secret in
 Matrix client API scope (`urn:matrix:org.matrix.msc2967.client:api:*`) and a
 device scope.
 
-Any active token MAS issues for this resource is accepted, so by default every
-user on your homeserver can connect. Each user gets their own encrypted SQLite
+Any active token with these scopes is accepted, so by default every user on your
+homeserver can connect. A token whose audience names another resource is refused.
+A token without an audience is accepted, because some clients do not ask for one,
+so a token MAS issued to another Matrix client works here too
+([ADR-03](docs/decisions.md#adr-03-accept-tokens-without-aud-claim)). Each user gets their own encrypted SQLite
 store (keys and sync state), their own matrix-sdk client and their own rate
 limits. Store keys are derived from `MATRIX_MCP_STORE_PEPPER`. Access tokens are
 not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
@@ -163,7 +169,7 @@ not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
 | `MATRIX_MCP_AUTHORIZATION_SERVER` | yes | — | MAS issuer, copied byte for byte from the `issuer` field of its metadata, usually with a trailing slash: `https://mas.example.com/`. Clients refuse the metadata when the two differ. |
 | `MATRIX_MCP_HOMESERVER_URL` | yes | — | Homeserver client API URL, e.g. `https://matrix.example.com`. |
 | `MATRIX_MCP_SERVER_NAME` | yes | — | Matrix server name, e.g. `example.com`. |
-| `MATRIX_MCP_INTROSPECTION_CLIENT_ID` | yes | — | OAuth client id for MAS introspection and the `/setup` sign-in. Register `<MATRIX_MCP_RESOURCE_URL>/setup/callback` as its redirect URI. |
+| `MATRIX_MCP_INTROSPECTION_CLIENT_ID` | yes | — | OAuth client id (a ULID) for MAS introspection and the `/setup` sign-in. Register `<MATRIX_MCP_RESOURCE_URL>/setup/callback` as its redirect URI. |
 | `MATRIX_MCP_INTROSPECTION_CLIENT_SECRET` | yes | — | Its client secret. |
 | `MATRIX_MCP_STORE_DIR` | yes | — | Directory for the per-user encrypted stores. Persist it. |
 | `MATRIX_MCP_STORE_PEPPER` | yes | — | At least 32 bytes of random data. Losing or changing it makes every store unreadable. |
@@ -187,7 +193,7 @@ not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
 | `MATRIX_MCP_HTTP_DIAG` | no | off | `1`/`true`/`on`/`yes` logs sanitized per-request HTTP metadata. |
 | `MATRIX_MCP_LOG_FORMAT` | no | compact | `json` for JSON log lines. |
 | `RUST_LOG` | no | `matrix_mcp=info,tower_http=info,axum=info,info` | Log filter. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | no | — | Enables OpenTelemetry trace export. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | no | — | Enables OpenTelemetry trace export over gRPC, e.g. `http://otel-collector:4317`. `https://` is not supported. |
 
 ## Security
 

@@ -43,6 +43,9 @@
 //! `authentication/matrix/mod.rs:787` in 0.19.1), and the release profile sets
 //! `panic = "abort"`, so an in-place swap takes the whole process down.
 //!
+//! When the homeserver rejects the token, the sync task ends and the entry is
+//! removed; nothing else would free the client of a device that never returns.
+//!
 //! A replaced client must actually be freed, and matrix-sdk on its own never
 //! frees one that has synced: see [`LatestEventsRuntime`]. Each entry owns the
 //! runtime its `LatestEvents` tasks run on and shuts it down when the entry is
@@ -74,7 +77,7 @@ use matrix_sdk::ruma::{OwnedDeviceId, UserId};
 use matrix_sdk::store::{RoomLoadSettings, StateStoreDataKey};
 use matrix_sdk::{Client, SessionMeta};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -149,6 +152,8 @@ impl ClientKey {
 /// detaches the task. We must call `.abort()` ourselves to stop the sync
 /// loop when this entry is evicted or replaced.
 struct CachedClient {
+    /// First, so that it is free again once `client` is dropped.
+    _slot: ClientSlot,
     client: Arc<Client>,
     sync_task: JoinHandle<()>,
     /// Periodic event-cache shrink; see [`event_cache_shrinker`]. Aborted in
@@ -250,8 +255,23 @@ const DRAIN_POLL: Duration = Duration::from_millis(50);
 const FIRST_SYNC_CEILING: Duration = Duration::from_secs(30);
 const FIRST_SYNC_POLL: Duration = Duration::from_millis(100);
 
+/// How many clients one MAS subject may have at once. A client is a set of
+/// stores and a thread, and MAS lets the caller choose the device id.
+const MAX_CLIENTS_PER_SUBJECT: usize = 16;
+
+/// Told to a device's `/channel` sessions when its sync loop has ended: the
+/// connection stays open, but no message can arrive on it any more.
+const CHANNEL_SYNC_ENDED: &str = "[matrix-mcp no longer receives messages for this session: the \
+     homeserver does not accept its access token any more. Tell the user that the session needs \
+     a valid token and has to reconnect.]";
+
 /// Upper bound on a `/keys/query` response body read by the mint probe.
 const KEYS_PROBE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Its reference count says how many clients a MAS subject has.
+type ClientSlot = Arc<()>;
+type ClientMap = RwLock<HashMap<ClientKey, Arc<CachedClient>>>;
+type RetiringMap = std::sync::Mutex<HashMap<ClientKey, Vec<Weak<Client>>>>;
 
 /// In-memory cache mapping [`ClientKey`] -> `matrix_sdk::Client`.
 /// Clone-cheap: every field is shared.
@@ -264,11 +284,13 @@ const KEYS_PROBE_MAX_BYTES: usize = 1024 * 1024;
 pub struct MatrixClientCache {
     homeserver_url: String,
     store: StoreConfig,
-    inner: Arc<RwLock<HashMap<ClientKey, Arc<CachedClient>>>>,
+    inner: Arc<ClientMap>,
     build_locks: Arc<std::sync::Mutex<HashMap<ClientKey, Arc<tokio::sync::Mutex<()>>>>>,
     /// Clients removed from `inner` whose store may still be in use by an
     /// in-flight call. A rebuild for the same key waits for these to drop.
-    retiring: Arc<std::sync::Mutex<HashMap<ClientKey, Vec<Weak<Client>>>>>,
+    retiring: Arc<RetiringMap>,
+    /// Client slots per MAS subject, see [`MAX_CLIENTS_PER_SUBJECT`].
+    slots: Arc<std::sync::Mutex<HashMap<String, ClientSlot>>>,
     /// Live `/channel` sessions, when the channel mount is enabled.
     ///
     /// Held here because the per-device sync task is the only thing that sees
@@ -303,6 +325,7 @@ impl MatrixClientCache {
             inner: Arc::new(RwLock::new(HashMap::new())),
             build_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             retiring: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             channel: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -361,18 +384,65 @@ impl MatrixClientCache {
     /// on `CachedClient`) and removes the entry. The client is remembered as
     /// retiring, so the next build for this key waits for it to be released
     /// before opening the same store again. Other devices of the same MXID
-    /// are not touched.
+    /// are not touched. The device's `/channel` sessions are told.
     pub async fn evict(&self, key: &ClientKey) {
-        let removed = {
-            let mut map = self.inner.write().await;
-            let removed = map.remove(key);
-            crate::metrics::ACTIVE_CLIENTS.set(i64::try_from(map.len()).unwrap_or(i64::MAX));
-            removed
-        };
-        if let Some(old) = removed {
-            self.park(key, &old);
+        if let Some(old) = take_entry(&self.inner, &self.retiring, key, None).await {
             debug!(route = %key.route(), "evicted cached matrix-sdk client");
+            if let Some(channel) = self.channel.clone() {
+                let route = key.channel_route(&old.mas_subject);
+                tokio::spawn(async move { channel.notify(&route, CHANNEL_SYNC_ENDED, &[]).await });
+            }
         }
+    }
+
+    /// Remove `entry` once its sync loop has ended by itself. It can never
+    /// serve a request again, but would keep its stores, its thread and its
+    /// slot until the same device came back.
+    fn remove_when_ended(
+        &self,
+        key: ClientKey,
+        entry: &Arc<CachedClient>,
+        ended: oneshot::Receiver<()>,
+    ) {
+        // Weak, or this task would keep the cache alive, and with it the task.
+        let inner = Arc::downgrade(&self.inner);
+        let entry = Arc::downgrade(entry);
+        let retiring = Arc::clone(&self.retiring);
+        let channel = self.channel.clone();
+        tokio::spawn(async move {
+            let _ = ended.await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let Some(old) = take_entry(&inner, &retiring, &key, Some(&entry)).await else {
+                return;
+            };
+            debug!(route = %key.route(), "removed a matrix-sdk client whose sync has ended");
+            let route = key.channel_route(&old.mas_subject);
+            drop(old);
+            if let Some(channel) = channel {
+                channel.notify(&route, CHANNEL_SYNC_ENDED, &[]).await;
+            }
+        });
+    }
+
+    /// A slot for one more client of `mas_subject`, or an error at the limit.
+    fn client_slot(&self, mas_subject: &str) -> Result<ClientSlot> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The map holds one reference itself, and `slot` below another.
+        slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        let slot = Arc::clone(slots.entry(mas_subject.to_owned()).or_default());
+        drop(slots);
+        if Arc::strong_count(&slot) > MAX_CLIENTS_PER_SUBJECT + 1 {
+            return Err(anyhow!(
+                "this account already has {MAX_CLIENTS_PER_SUBJECT} devices connected to this \
+                 server; disconnect one, or retry when the token of one has expired"
+            ));
+        }
+        Ok(slot)
     }
 
     /// Return the cached `Client` for `key` without touching its session
@@ -432,12 +502,7 @@ impl MatrixClientCache {
         // Whatever is cached for this key is stale (dead sync loop) or holds
         // a different token of the same subject. Retire it and wait for it to
         // let go of the store.
-        let old = {
-            let mut map = self.inner.write().await;
-            let old = map.remove(&key);
-            crate::metrics::ACTIVE_CLIENTS.set(i64::try_from(map.len()).unwrap_or(i64::MAX));
-            old
-        };
+        let old = take_entry(&self.inner, &self.retiring, &key, None).await;
         let reason = if old.is_some() { "replaced" } else { "new" };
         if let Some(old) = old {
             debug!(
@@ -445,12 +510,15 @@ impl MatrixClientCache {
                 sync_finished = old.sync_task.is_finished(),
                 "replacing cached matrix-sdk client"
             );
-            self.park(&key, &old);
             drop(old);
         }
         self.drain(&key).await?;
 
-        let cached = Arc::new(self.build_cached(&key, identity, access_token).await?);
+        let slot = self.client_slot(&identity.mas_subject)?;
+        let (cached, ended) = self
+            .build_cached(&key, identity, access_token, slot)
+            .await?;
+        let cached = Arc::new(cached);
         crate::metrics::CLIENT_BUILDS_TOTAL
             .with_label_values(&[reason])
             .inc();
@@ -459,6 +527,7 @@ impl MatrixClientCache {
             map.insert(key.clone(), Arc::clone(&cached));
             crate::metrics::ACTIVE_CLIENTS.set(i64::try_from(map.len()).unwrap_or(i64::MAX));
         }
+        self.remove_when_ended(key.clone(), &cached, ended);
         // Release the lock first, so that a second call waits for the same sync.
         drop(build);
         self.ready(&key, cached).await
@@ -501,17 +570,6 @@ impl MatrixClientCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(guard.entry(key.clone()).or_default())
-    }
-
-    fn park(&self, key: &ClientKey, old: &CachedClient) {
-        let mut guard = self
-            .retiring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .entry(key.clone())
-            .or_default()
-            .push(Arc::downgrade(&old.client));
     }
 
     /// Wait until every retired client for `key` has been dropped, or refuse.
@@ -740,7 +798,8 @@ impl MatrixClientCache {
         key: &ClientKey,
         identity: &AuthenticatedIdentity,
         access_token: &str,
-    ) -> Result<CachedClient> {
+        slot: ClientSlot,
+    ) -> Result<(CachedClient, oneshot::Receiver<()>)> {
         let user_id =
             UserId::parse(&key.mxid).with_context(|| format!("parse mxid: {}", key.mxid))?;
         let device_id = OwnedDeviceId::from(key.device_id.as_str());
@@ -829,7 +888,13 @@ impl MatrixClientCache {
         // the task is aborted, and it never keeps the client alive itself.
         let client_arc = Arc::new(client);
         let sync_weak = Arc::downgrade(&client_arc);
-        let sync_task = tokio::spawn(sync_watchdog(sync_weak, key.route()));
+        let route = key.route();
+        // Never sent on: `ended` resolves when the task drops the sender.
+        let (running, ended) = oneshot::channel::<()>();
+        let sync_task = tokio::spawn(async move {
+            sync_watchdog(sync_weak, route).await;
+            drop(running);
+        });
         let shrink_task = tokio::spawn(event_cache_shrinker(
             Arc::downgrade(&client_arc),
             key.route(),
@@ -837,7 +902,8 @@ impl MatrixClientCache {
         ));
 
         debug!(route = %key.route(), "matrix-sdk client ready");
-        Ok(CachedClient {
+        let cached = CachedClient {
+            _slot: slot,
             client: client_arc,
             sync_task,
             shrink_task,
@@ -846,8 +912,45 @@ impl MatrixClientCache {
             store_kind: choice.kind(),
             keys_checked: AtomicBool::new(false),
             _latest_events: latest_events,
-        })
+        };
+        Ok((cached, ended))
     }
+}
+
+/// Remove the entry for `key`, or only the entry `only` if that is given, and
+/// remember its client as retiring.
+///
+/// Both under the map lock: a build that finds no entry for the key must find
+/// the client that still has the store open.
+async fn take_entry(
+    inner: &ClientMap,
+    retiring: &RetiringMap,
+    key: &ClientKey,
+    only: Option<&Weak<CachedClient>>,
+) -> Option<Arc<CachedClient>> {
+    let mut map = inner.write().await;
+    if let Some(only) = only
+        && !map
+            .get(key)
+            .is_some_and(|entry| std::ptr::eq(Arc::as_ptr(entry), only.as_ptr()))
+    {
+        return None;
+    }
+    let old = map.remove(key)?;
+    crate::metrics::ACTIVE_CLIENTS.set(i64::try_from(map.len()).unwrap_or(i64::MAX));
+    {
+        let mut retiring = retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Devices that never come back would otherwise stay listed.
+        retiring.retain(|_, clients| clients.iter().any(|c| c.strong_count() > 0));
+        retiring
+            .entry(key.clone())
+            .or_default()
+            .push(Arc::downgrade(&old.client));
+    }
+    drop(map);
+    Some(old)
 }
 
 /// Import the cross-signing identity for accounts this deployment set up
@@ -1051,7 +1154,7 @@ async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String) {
                         attempt = attempt,
                         error = %e,
                         "matrix-sdk sync hit permanent auth failure; \
-                         exiting watchdog (cache will rebuild on next /mcp request)",
+                         exiting watchdog (the client is removed; the next call builds a new one)",
                     );
                     return;
                 }
@@ -1733,12 +1836,11 @@ mod tests {
     }
 
     /// `inspect-store` and `resolve_store` read an account through
-    /// `stored_account`, and the migration contract says that is a write on
+    /// `stored_account`, and `docs/multi-device.md` says that is a write on
     /// an older store, to the crypto database only. This pins "a write, and
     /// only there" so the docs cannot drift back to "read-only". It does not
     /// by itself show a *migration*: the fixture carries a `-wal`, so a
-    /// checkpoint alone changes the file. The schema versions in
-    /// `docs/multi-device.md` were read from the `kv` table separately.
+    /// checkpoint alone changes the file.
     #[tokio::test]
     async fn reading_the_account_of_a_0_17_store_writes_the_crypto_database_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2160,15 +2262,14 @@ mod tests {
     const SYNCED_ROOM: &str = "!synced:example.org";
 
     /// Each bearer's first `/sync` succeeds with one joined room and a
-    /// message; every later `/sync` with that bearer is the `401
-    /// M_UNKNOWN_TOKEN` an expired MAS token gets. That is the life of a
-    /// production client: it syncs, its token expires, the watchdog exits, and
-    /// the next request with a fresh token replaces it.
-    struct SyncOnceThenExpire {
+    /// message. Every later one stays open, or with `expire` is the `401
+    /// M_UNKNOWN_TOKEN` an expired MAS token gets.
+    struct SyncOnce {
+        expire: bool,
         seen: std::sync::Mutex<std::collections::HashSet<String>>,
     }
 
-    impl wiremock::Respond for SyncOnceThenExpire {
+    impl wiremock::Respond for SyncOnce {
         fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
             let bearer = request
                 .headers
@@ -2177,6 +2278,9 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             let first = self.seen.lock().unwrap().insert(bearer.clone());
+            if !first && !self.expire {
+                return ResponseTemplate::new(200).set_delay(Duration::from_mins(5));
+            }
             if !first {
                 return ResponseTemplate::new(401).set_body_json(serde_json::json!({
                     "errcode": "M_UNKNOWN_TOKEN",
@@ -2217,11 +2321,12 @@ mod tests {
         }
     }
 
-    async fn homeserver_that_syncs_once_per_token() -> MockServer {
+    async fn homeserver_that_syncs_once_per_token(expire: bool) -> MockServer {
         let server = homeserver_without_keys().await;
         Mock::given(method("GET"))
             .and(path("/_matrix/client/v3/sync"))
-            .respond_with(SyncOnceThenExpire {
+            .respond_with(SyncOnce {
+                expire,
                 seen: std::sync::Mutex::default(),
             })
             .mount(&server)
@@ -2263,15 +2368,15 @@ mod tests {
 
     /// matrix-sdk's `LatestEvents` keeps every client that has synced alive
     /// forever (see `LatestEventsRuntime`), and production replaces a client
-    /// each time its token expires. Each generation
-    /// here completes a real sync before its token "expires", because a client
+    /// each time its token changes. Each generation
+    /// here completes a real sync first, because a client
     /// that never synced was always freed: the leak needs `process_sync` to
     /// have initialised `LatestEvents`.
     #[tokio::test]
     async fn a_replaced_client_that_has_synced_is_freed() {
         const GENERATIONS: usize = 3;
         const CEILING: Duration = Duration::from_secs(10);
-        let hs = homeserver_that_syncs_once_per_token().await;
+        let hs = homeserver_that_syncs_once_per_token(false).await;
         let root = tempfile::tempdir().unwrap();
         let cache = cache_at(&hs.uri(), root.path().to_path_buf());
         let key = ClientKey {
@@ -2290,18 +2395,10 @@ mod tests {
                 .await
                 .unwrap();
             witnesses.push(freed_witness(&client));
-            // The first call already sees the room; the token then expires
-            // and the watchdog exits, as in production.
+            // The first call already sees the room.
             assert!(
                 client.get_room(&synced_room).is_some(),
                 "generation {generation} answered before its first sync"
-            );
-            assert!(
-                eventually(CEILING, async || {
-                    cache.inner.read().await[&key].sync_task.is_finished()
-                })
-                .await,
-                "generation {generation}'s sync loop did not stop on the expired token"
             );
             // Control: alive while cached, or every "freed" below is vacuous.
             assert_eq!(witnesses[generation].strong_count(), 1);
@@ -2324,6 +2421,87 @@ mod tests {
             eventually(CEILING, async || last.strong_count() == 0).await,
             "an evicted client was never freed"
         );
+    }
+
+    /// A finished client can never answer again, and only a call from the same
+    /// device used to remove it.
+    #[tokio::test]
+    async fn an_expired_client_is_removed_and_its_channel_session_is_told() {
+        struct Channel;
+        impl rmcp::ServerHandler for Channel {}
+
+        const CEILING: Duration = Duration::from_secs(10);
+        let hs = homeserver_that_syncs_once_per_token(true).await;
+        let root = tempfile::tempdir().unwrap();
+        let registry = crate::channel::ChannelRegistry::new();
+        let cache = cache_at(&hs.uri(), root.path().to_path_buf()).with_channel(registry.clone());
+        let me = identity(Some(DEV_B), Some(1_000));
+        let route = ClientKey::from_identity(&me)
+            .unwrap()
+            .channel_route(&me.mas_subject);
+
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let session = rmcp::service::serve_directly(
+            Channel,
+            (
+                Box::pin(futures::sink::unfold(
+                    sent,
+                    |sent, message: rmcp::model::ServerJsonRpcMessage| async move {
+                        let _ = sent.send(serde_json::to_string(&message).unwrap());
+                        Ok::<_, std::convert::Infallible>(sent)
+                    },
+                )),
+                futures::stream::pending(),
+            ),
+            None,
+        );
+        registry
+            .register(&route, "session".to_owned(), session.peer().clone())
+            .await;
+
+        let client = cache.for_user(&me, "dev_b-1").await.unwrap();
+        let freed = freed_witness(&client);
+        drop(client);
+
+        assert!(
+            eventually(CEILING, async || cache.inner.read().await.is_empty()).await,
+            "the expired client stayed in the cache"
+        );
+        assert!(
+            eventually(CEILING, async || freed.strong_count() == 0).await,
+            "the expired client was removed but never freed"
+        );
+        let told = tokio::time::timeout(CEILING, received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(told.contains("no longer receives messages"), "{told}");
+
+        // The device comes back with a fresh token.
+        cache.for_user(&me, "dev_b-2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_account_cannot_hold_an_unlimited_number_of_clients() {
+        let hs = homeserver_that_syncs_once_per_token(false).await;
+        let root = tempfile::tempdir().unwrap();
+        let cache = cache_at(&hs.uri(), root.path().to_path_buf());
+        let me = identity(Some(DEV_A), Some(1_000));
+        let others: Vec<_> = (1..MAX_CLIENTS_PER_SUBJECT)
+            .map(|_| cache.client_slot(&me.mas_subject).unwrap())
+            .collect();
+
+        cache.for_user(&me, "dev_a-1").await.unwrap();
+        let second = identity(Some(DEV_B), Some(1_000));
+        let err = cache.for_user(&second, "dev_b-1").await.unwrap_err();
+        assert!(err.to_string().contains("devices connected"), "{err:#}");
+        assert!(!device_dir(root.path(), MXID, DEV_B).exists());
+        // A new token for a connected device replaces its own client.
+        cache.for_user(&me, "dev_a-2").await.unwrap();
+        // Another account is not affected, and a freed slot is usable.
+        drop(cache.client_slot("01JOTHER").unwrap());
+        drop(others);
+        cache.for_user(&second, "dev_b-1").await.unwrap();
     }
 
     #[tokio::test]

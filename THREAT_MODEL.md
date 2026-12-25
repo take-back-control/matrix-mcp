@@ -26,6 +26,12 @@ secret, so a wire attacker can't forge an active-token response. Bearer
 tokens travel in `Authorization` headers, never logged, never persisted.
 Setup cookies use `__Secure-` + `HttpOnly` + `SameSite=Lax`.
 
+**Tokens for other services.** A token whose audience names another resource
+is refused, and so is one without the Matrix API scope. A token without an
+audience is accepted, because some clients do not ask for one. A token that
+MAS issued to another Matrix client therefore works here too. See
+[ADR-03](docs/decisions.md#adr-03-accept-tokens-without-aud-claim).
+
 **Leaked session ids.** An MCP session id works only with a token of the
 account that opened the session; any other token gets 404.
 
@@ -35,7 +41,7 @@ The pepper is a single deployment-wide secret held in your secret store.
 
 **Authenticated denial of service.** Per-mxid rate limits on reads and
 writes (configurable). One user can't exhaust resources at others'
-expense. Request bodies are limited to 2 MiB. Concurrent MCP sessions are capped at 2048;
+expense. One account can have 16 devices connected at once. Request bodies are limited to 2 MiB. Concurrent MCP sessions are capped at 2048;
 overflow gets HTTP 500. `download_attachment` has a size cap. URL media uploads and
 TTS responses are stream-capped before buffering the full body.
 

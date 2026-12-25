@@ -25,11 +25,9 @@
 //!
 //! ## Memory bound
 //!
-//! Buckets are retained for the lifetime of the process; map growth is
-//! bounded by the number of distinct bearer hashes + MAS subjects, which
-//! is small for matrix-mcp's threat model (single tenant today, dozens
-//! long-term). Token rotation may churn a handful of extra entries, but
-//! each bucket is only a few hundred bytes — no eviction needed.
+//! A refreshed token is a new key, so buckets nobody uses any more pile up.
+//! Above [`SWEEP_ABOVE`] entries the buckets that have refilled completely are
+//! dropped: a new one behaves the same.
 //!
 //! ## Quota knobs
 //!
@@ -41,14 +39,10 @@
 //! - `MATRIX_MCP_MAX_INITIALIZES_PER_IDENTITY` (default 16)
 //! - `MATRIX_MCP_INITIALIZE_REFILL_SECS` (default 120)
 
-use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use governor::clock::DefaultClock;
-use governor::state::{InMemoryState, NotKeyed};
-use governor::{Quota, RateLimiter};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 
 /// Default burst of fresh MCP sessions for one bearer or MAS subject.
 /// Operators sharing a MAS subject across multiple clients can raise this
@@ -68,9 +62,19 @@ pub const MAX_INITIALIZES_PER_IDENTITY: u32 = 16;
 /// allow about 31 sessions, far below `session::MAX_SESSIONS`.
 pub const INITIALIZE_REFILL_INTERVAL: Duration = Duration::from_mins(2);
 
-/// Limiter type alias — `governor`'s direct (non-keyed) variant; we
-/// build one per identity and hand it out keyed by bearer-hash or sub.
-type Bucket = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
+/// Above this many buckets, refilled ones are dropped.
+const SWEEP_ABOVE: usize = 1024;
+
+/// One bucket per bearer hash or MAS subject.
+type Buckets = DefaultKeyedRateLimiter<String>;
+
+/// Take one token from `key`'s bucket.
+fn take(buckets: &Buckets, key: &str) -> Result<(), RateLimited> {
+    if buckets.len() > SWEEP_ABOVE {
+        buckets.retain_recent();
+    }
+    buckets.check_key(&key.to_owned()).map_err(|_| RateLimited)
+}
 
 /// What kind of MCP tool this call is. Drives which quota applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +89,10 @@ pub struct RateLimited;
 
 #[derive(Debug)]
 pub struct Limiter {
-    reads_per_min: NonZeroU32,
-    writes_per_min: NonZeroU32,
-    bearer_read: RwLock<HashMap<String, Arc<Bucket>>>,
-    bearer_write: RwLock<HashMap<String, Arc<Bucket>>>,
-    sub_read: RwLock<HashMap<String, Arc<Bucket>>>,
-    sub_write: RwLock<HashMap<String, Arc<Bucket>>>,
+    bearer_read: Buckets,
+    bearer_write: Buckets,
+    sub_read: Buckets,
+    sub_write: Buckets,
 }
 
 impl Limiter {
@@ -99,13 +101,14 @@ impl Limiter {
     /// don't pass `0`.
     #[must_use]
     pub fn new(reads_per_min: u32, writes_per_min: u32) -> Option<Self> {
+        // One token every (60/n) seconds with a burst of `n`.
+        let reads = Quota::per_minute(NonZeroU32::new(reads_per_min)?);
+        let writes = Quota::per_minute(NonZeroU32::new(writes_per_min)?);
         Some(Self {
-            reads_per_min: NonZeroU32::new(reads_per_min)?,
-            writes_per_min: NonZeroU32::new(writes_per_min)?,
-            bearer_read: RwLock::new(HashMap::new()),
-            bearer_write: RwLock::new(HashMap::new()),
-            sub_read: RwLock::new(HashMap::new()),
-            sub_write: RwLock::new(HashMap::new()),
+            bearer_read: RateLimiter::keyed(reads),
+            bearer_write: RateLimiter::keyed(writes),
+            sub_read: RateLimiter::keyed(reads),
+            sub_write: RateLimiter::keyed(writes),
         })
     }
 
@@ -117,60 +120,13 @@ impl Limiter {
         sub: Option<&str>,
         category: Category,
     ) -> Result<(), RateLimited> {
-        let (bearer_map, sub_map, quota) = match category {
-            Category::Read => (&self.bearer_read, &self.sub_read, self.reads_per_min),
-            Category::Write => (&self.bearer_write, &self.sub_write, self.writes_per_min),
+        let (bearers, subs) = match category {
+            Category::Read => (&self.bearer_read, &self.sub_read),
+            Category::Write => (&self.bearer_write, &self.sub_write),
         };
-        let bearer_bucket = get_or_insert(bearer_map, bearer_hash, quota);
-        if bearer_bucket.check().is_err() {
-            return Err(RateLimited);
-        }
-        if let Some(s) = sub {
-            let sub_bucket = get_or_insert(sub_map, s, quota);
-            if sub_bucket.check().is_err() {
-                return Err(RateLimited);
-            }
-        }
-        Ok(())
+        take(bearers, bearer_hash)?;
+        sub.map_or(Ok(()), |sub| take(subs, sub))
     }
-}
-
-fn get_or_insert(
-    map: &RwLock<HashMap<String, Arc<Bucket>>>,
-    key: &str,
-    quota: NonZeroU32,
-) -> Arc<Bucket> {
-    // `governor::Quota::per_minute(n)` translates to one token every
-    // (60/n) seconds with a burst of `n`.
-    get_or_insert_with_quota(map, key, Quota::per_minute(quota))
-}
-
-fn get_or_insert_with_quota(
-    map: &RwLock<HashMap<String, Arc<Bucket>>>,
-    key: &str,
-    quota: Quota,
-) -> Arc<Bucket> {
-    if let Ok(guard) = map.read()
-        && let Some(b) = guard.get(key)
-    {
-        return Arc::clone(b);
-    }
-    // Slow path: re-check under write lock to avoid double-insert under
-    // contention.
-    let mut guard = match map.write() {
-        Ok(g) => g,
-        // RwLock poisoning is unrecoverable here. A poisoned lock means a
-        // panic happened while holding the lock — the safe thing is to
-        // fall through to "no rate-limiting for this caller right now"
-        // rather than panic again and tear down the server. Logged
-        // upstream via tracing in the call site if it ever fires.
-        Err(p) => p.into_inner(),
-    };
-    Arc::clone(
-        guard
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(RateLimiter::direct(quota))),
-    )
 }
 
 /// Rate limiter dedicated to fresh MCP session creation (the
@@ -185,10 +141,9 @@ fn get_or_insert_with_quota(
 /// either.
 #[derive(Debug)]
 pub struct InitializeLimiter {
-    quota: Quota,
     refill_interval: Duration,
-    bearer: RwLock<HashMap<String, Arc<Bucket>>>,
-    sub: RwLock<HashMap<String, Arc<Bucket>>>,
+    bearer: Buckets,
+    sub: Buckets,
 }
 
 impl InitializeLimiter {
@@ -201,10 +156,9 @@ impl InitializeLimiter {
             .unwrap_or_else(|| Quota::per_minute(NonZeroU32::MIN))
             .allow_burst(burst);
         Self {
-            quota,
             refill_interval: replenish_1_per,
-            bearer: RwLock::new(HashMap::new()),
-            sub: RwLock::new(HashMap::new()),
+            bearer: RateLimiter::keyed(quota),
+            sub: RateLimiter::keyed(quota),
         }
     }
 
@@ -215,17 +169,8 @@ impl InitializeLimiter {
 
     /// Check both per-bearer-hash and per-sub initialize buckets.
     pub fn check(&self, bearer_hash: &str, sub: Option<&str>) -> Result<(), RateLimited> {
-        let bearer_bucket = get_or_insert_with_quota(&self.bearer, bearer_hash, self.quota);
-        if bearer_bucket.check().is_err() {
-            return Err(RateLimited);
-        }
-        if let Some(s) = sub {
-            let sub_bucket = get_or_insert_with_quota(&self.sub, s, self.quota);
-            if sub_bucket.check().is_err() {
-                return Err(RateLimited);
-            }
-        }
-        Ok(())
+        take(&self.bearer, bearer_hash)?;
+        sub.map_or(Ok(()), |sub| take(&self.sub, sub))
     }
 }
 
@@ -304,6 +249,26 @@ mod tests {
         assert!(l.check("h", None).is_err());
         // Different bearer → fresh bucket.
         l.check("h2", None).unwrap();
+    }
+
+    #[test]
+    fn refilled_buckets_are_dropped_and_exhausted_ones_kept() {
+        let quota = Quota::with_period(Duration::from_secs(1))
+            .unwrap()
+            .allow_burst(NonZeroU32::new(10).unwrap());
+        let buckets = RateLimiter::keyed(quota);
+        for token in 0..=SWEEP_ABOVE {
+            take(&buckets, &format!("old-{token}")).unwrap();
+        }
+        // governor counts a bucket as fresh two periods after its first use.
+        std::thread::sleep(Duration::from_millis(2100));
+        for _ in 0..10 {
+            take(&buckets, "busy").unwrap();
+        }
+        assert!(take(&buckets, "busy").is_err());
+        assert!(buckets.len() < 10, "{} buckets left", buckets.len());
+        buckets.retain_recent();
+        assert!(take(&buckets, "busy").is_err(), "the sweep reset a limit");
     }
 
     #[test]

@@ -143,17 +143,17 @@ directory would corrupt the Olm state.
 
 ### Decision
 
-`replicas: 1`. Multi-replica support requires matrix-sdk's
+`replicas: 1` with `strategy: Recreate`, so that an update stops the old pod
+before the new one opens the stores. Multi-replica support requires matrix-sdk's
 `CrossProcessLockConfig` at minimum, and likely separate per-replica
 store directories with shared distributed state. Deferred.
 
 ### Consequences
 
-- Zero-downtime deploys are not possible without draining the single pod.
-  The `PodDisruptionBudget minAvailable: 1` limits but does not eliminate
-  disruption during node maintenance.
-- In practice, a rolling restart takes ~10 s and claude.ai's retry
-  handles it transparently.
+- Zero-downtime deploys and node drains are not possible. A
+  `PodDisruptionBudget` cannot change that; with `minAvailable: 1` it only
+  blocks the drain.
+- In practice, a restart takes ~10 s and claude.ai's retry handles it.
 
 ---
 

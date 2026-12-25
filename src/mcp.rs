@@ -717,6 +717,14 @@ fn build_opus_tags() -> Vec<u8> {
     tags
 }
 
+/// [`transcode_wav_to_ogg_opus`] off the async runtime: encoding minutes of
+/// speech would hold up a worker.
+async fn encode_speech(wav: Vec<u8>) -> Result<(Vec<u8>, Duration, Vec<u16>), ErrorData> {
+    tokio::task::spawn_blocking(move || transcode_wav_to_ogg_opus(&wav))
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("encode the speech: {e}"), None))?
+}
+
 /// Transcode a mono 16-bit PCM WAV into an Ogg/Opus stream
 /// (`audio/ogg`). Returns `(ogg_bytes, duration, waveform)` —
 /// the waveform is 40 peak samples in 0..=1024.
@@ -1950,6 +1958,10 @@ pub struct ListThreadsParams {
     /// in. Default `false` (return all thread roots).
     #[serde(default)]
     pub only_participated: bool,
+    /// Pagination token. Pass the previous call's `prev_batch_token` to get
+    /// older threads.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 const fn default_threads_limit() -> u32 {
@@ -1983,9 +1995,8 @@ pub struct ThreadRootInfo {
 pub struct ListThreadsResult {
     pub room_id: String,
     pub threads: Vec<ThreadRootInfo>,
-    /// Opaque pagination token from Synapse. When present, pass
-    /// nothing for now (matrix-mcp doesn't expose pagination on
-    /// this tool yet) — surfaced for future extension.
+    /// Pass this as `from` on the next call to get older threads. `null`
+    /// means there are no more.
     pub prev_batch_token: Option<String>,
 }
 
@@ -2196,6 +2207,10 @@ pub struct GetSpaceHierarchyParams {
     /// `suggested: true` in their `m.space.child` events.
     #[serde(default)]
     pub suggested_only: bool,
+    /// Pagination token. Pass the previous call's `next_batch_token` to get
+    /// the next rooms, with the same `max_depth` and `suggested_only`.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 const fn default_space_hierarchy_limit() -> u32 {
@@ -2225,7 +2240,8 @@ pub struct SpaceHierarchyRoom {
 pub struct GetSpaceHierarchyResult {
     pub root_room_id: String,
     pub rooms: Vec<SpaceHierarchyRoom>,
-    /// Pagination token. `null` when the response is final.
+    /// Pass this as `from` on the next call to get the next rooms. `null`
+    /// means there are no more.
     pub next_batch_token: Option<String>,
 }
 
@@ -4348,7 +4364,8 @@ impl MatrixMcpService {
                        thread root's event id, sender, timestamp, and a sandbox-wrapped \
                        body so the caller can pick which threads to dive into via \
                        `read_thread`. Optional `only_participated` filter restricts to \
-                       threads the caller has replied in.",
+                       threads the caller has replied in. When `prev_batch_token` is \
+                       set, pass it as `from` to get older threads.",
         annotations(
             title = "List threads",
             read_only_hint = true,
@@ -4379,7 +4396,7 @@ impl MatrixMcpService {
                     IncludeThreads::All
                 },
                 limit: Some(limit.into()),
-                ..Default::default()
+                from: params.from,
             };
             let roots = room
                 .list_threads(opts)
@@ -7171,13 +7188,12 @@ impl MatrixMcpService {
 
     /// List the rooms inside a Matrix **space** (a room of type
     /// `m.space`). Uses the spec `/rooms/{room_id}/hierarchy`
-    /// endpoint, paginated. Returns one page per call; if
-    /// `next_batch_token` is non-null there are more rooms to
-    /// fetch — pagination is not yet exposed at the MCP layer.
+    /// endpoint, paginated. Returns one page per call.
     #[tool(
         description = "List the rooms inside a Matrix space (room with room_type=m.space). \
                        Returns one paginated page of child rooms; configure max_depth \
-                       and limit, or filter to suggested_only.",
+                       and limit, or filter to suggested_only. When `next_batch_token` \
+                       is set, pass it as `from` to get the next rooms.",
         annotations(
             title = "Get space hierarchy",
             read_only_hint = true,
@@ -7208,6 +7224,7 @@ impl MatrixMcpService {
             req.limit = Some(limit.into());
             req.max_depth = Some(params.max_depth.into());
             req.suggested_only = params.suggested_only;
+            req.from = params.from;
             let response = client
                 .send(req)
                 .await
@@ -7700,7 +7717,7 @@ impl MatrixMcpService {
             .build()
             .map_err(|e| ErrorData::internal_error(format!("build http client: {e}"), None))?;
         let response = fetch_with_validated_redirects(&http, url, 3).await?;
-        let final_url = response.url().clone();
+        let filename = filename_from_url(response.url());
         if !response.status().is_success() {
             return Err(ErrorData::invalid_params(
                 format!(
@@ -7727,14 +7744,6 @@ impl MatrixMcpService {
         let mime_type: mime::Mime = ct.parse().unwrap_or(default_mime);
         let bytes =
             read_response_body_capped(response, self.upload_max_bytes, "remote URL").await?;
-        let filename = final_url
-            .as_str()
-            .split('/')
-            .next_back()
-            .and_then(|s| s.split('?').next())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("file")
-            .to_owned();
         Ok(FetchedMedia {
             bytes,
             mime_type,
@@ -7784,6 +7793,25 @@ async fn fetch_with_validated_redirects(
         format!("redirect chain exceeded {max_hops} hops at {current}"),
         None,
     ))
+}
+
+/// The last path segment of `url`, percent-decoded, as a file name.
+fn filename_from_url(url: &reqwest::Url) -> String {
+    let raw = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default();
+    let name: String = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .unwrap_or(std::borrow::Cow::Borrowed(raw))
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\') && !c.is_control())
+        .collect();
+    if name.is_empty() {
+        "file".to_owned()
+    } else {
+        name
+    }
 }
 
 /// Outcome of `fetch_media`.
@@ -8058,6 +8086,52 @@ impl MediaKind {
     }
 }
 
+/// The message for `send_file`, `send_video` and `send_audio`. Clients read
+/// `body` as a caption only when `filename` is set too.
+fn media_message(
+    kind: MediaKind,
+    caption: Option<String>,
+    filename: String,
+    mimetype: String,
+    size: Option<UInt>,
+    source: MediaSource,
+) -> MessageType {
+    use matrix_sdk::ruma::events::room::message::{
+        AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, VideoInfo,
+        VideoMessageEventContent,
+    };
+    let body = caption.unwrap_or_else(|| filename.clone());
+    match kind {
+        MediaKind::File => {
+            let mut info = FileInfo::new();
+            info.mimetype = Some(mimetype);
+            info.size = size;
+            let mut content = FileMessageEventContent::new(body, source);
+            content.filename = Some(filename);
+            content.info = Some(Box::new(info));
+            MessageType::File(content)
+        }
+        MediaKind::Video => {
+            let mut info = VideoInfo::new();
+            info.mimetype = Some(mimetype);
+            info.size = size;
+            let mut content = VideoMessageEventContent::new(body, source);
+            content.filename = Some(filename);
+            content.info = Some(Box::new(info));
+            MessageType::Video(content)
+        }
+        MediaKind::Audio => {
+            let mut info = AudioInfo::new();
+            info.mimetype = Some(mimetype);
+            info.size = size;
+            let mut content = AudioMessageEventContent::new(body, source);
+            content.filename = Some(filename);
+            content.info = Some(Box::new(info));
+            MessageType::Audio(content)
+        }
+    }
+}
+
 impl MatrixMcpService {
     /// Shared body for `send_file`, `send_video`, `send_audio`.
     /// Uploads from `url`, builds the right `MessageType`, sends to
@@ -8071,10 +8145,6 @@ impl MatrixMcpService {
         filename_override: Option<String>,
         kind: MediaKind,
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
-        use matrix_sdk::ruma::events::room::message::{
-            AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, VideoInfo,
-            VideoMessageEventContent,
-        };
         let started = Instant::now();
         let mxid_for_audit = identity_from_ctx(&ctx).map_or_else(String::new, |i| i.mxid);
         let room_id_for_audit = room_id_param.clone();
@@ -8087,38 +8157,11 @@ impl MatrixMcpService {
                 .fetch_media(&url, kind.expected_prefix(), kind.default_mime())
                 .await?;
             let display_filename = filename_override.unwrap_or(media.filename);
-            let body = caption.unwrap_or_else(|| display_filename.clone());
             let mime_str = media.mime_type.essence_str().to_owned();
             let size = UInt::try_from(media.bytes.len()).ok();
             let source = upload_for_room(&room, &media.mime_type, media.bytes).await?;
             let mxc_uri = mxc_uri_of(&source);
-            let msg_type = match kind {
-                MediaKind::File => {
-                    let mut info = FileInfo::new();
-                    info.mimetype = Some(mime_str);
-                    info.size = size;
-                    let mut content = FileMessageEventContent::new(body, source);
-                    content.filename = Some(display_filename);
-                    content.info = Some(Box::new(info));
-                    MessageType::File(content)
-                }
-                MediaKind::Video => {
-                    let mut info = VideoInfo::new();
-                    info.mimetype = Some(mime_str);
-                    info.size = size;
-                    let mut content = VideoMessageEventContent::new(body, source);
-                    content.info = Some(Box::new(info));
-                    MessageType::Video(content)
-                }
-                MediaKind::Audio => {
-                    let mut info = AudioInfo::new();
-                    info.mimetype = Some(mime_str);
-                    info.size = size;
-                    let mut content = AudioMessageEventContent::new(body, source);
-                    content.info = Some(Box::new(info));
-                    MessageType::Audio(content)
-                }
-            };
+            let msg_type = media_message(kind, caption, display_filename, mime_str, size, source);
             let send_resp = room
                 .send(RoomMessageEventContent::new(msg_type))
                 .await
@@ -8327,7 +8370,7 @@ impl MatrixMcpService {
             // renders this as a voice-memo bubble. WAV-mimetype voice
             // messages show as generic attachments in most clients
             // regardless of the MSC3245 voice flag.
-            let (ogg_bytes, duration, waveform_samples) = transcode_wav_to_ogg_opus(&wav_bytes)?;
+            let (ogg_bytes, duration, waveform_samples) = encode_speech(wav_bytes).await?;
             let ogg_len = ogg_bytes.len();
             let mime_type: mime::Mime = MIME_OPUS.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
             let source = upload_for_room(&room, &mime_type, ogg_bytes).await?;
@@ -9215,6 +9258,45 @@ mod tests {
             .unwrap();
         assert_eq!(response.bytes().await.unwrap(), b"media".as_slice());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_media_caption_does_not_replace_the_file_name() {
+        for kind in [MediaKind::File, MediaKind::Video, MediaKind::Audio] {
+            let message = |caption: Option<&str>| {
+                serde_json::to_value(media_message(
+                    kind,
+                    caption.map(str::to_owned),
+                    "clip.mp4".to_owned(),
+                    "video/mp4".to_owned(),
+                    None,
+                    MediaSource::Plain("mxc://example.org/x".into()),
+                ))
+                .unwrap()
+            };
+            let captioned = message(Some("Demo from today"));
+            assert_eq!(captioned["body"], "Demo from today", "{kind:?}");
+            assert_eq!(captioned["filename"], "clip.mp4", "{kind:?}");
+            assert_eq!(message(None)["body"], "clip.mp4", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_name_from_a_url_is_decoded() {
+        for (url, name) in [
+            ("https://a.example/My%20Report.pdf?x=/y", "My Report.pdf"),
+            ("https://a.example/%C3%9Cbersicht.pdf#p", "Übersicht.pdf"),
+            ("https://a.example/caf%E9.pdf", "caf%E9.pdf"),
+            ("https://a.example/a%2F..%5Cb%0A.txt", "a..b.txt"),
+            ("https://a.example/dir/", "file"),
+            ("https://a.example", "file"),
+        ] {
+            assert_eq!(
+                filename_from_url(&reqwest::Url::parse(url).unwrap()),
+                name,
+                "{url}"
+            );
+        }
     }
 
     // ---- room id resolution -------------------------------------------

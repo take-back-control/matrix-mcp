@@ -121,6 +121,8 @@ ruma = { version = "0.18", features = [
     # bubble) instead of a generic audio attachment.
     "unstable-msc3245-v1-compat",
 ] }
+# Decodes the file name in a URL. Already in the tree via `url`.
+percent-encoding = "2"
 # HKDF for deriving the per-user store-cipher key from the shared pepper.
 # `salt = mxid`, `ikm = pepper`, `info = "matrix-mcp-store-cipher v1"`.
 hkdf = "0.13"
@@ -166,9 +168,9 @@ tempfile = "3"
 tower = "0.5"
 
 [profile.release]
-# Optimise for binary size + decent perf; we're an HTTP server, not a CPU
-# crucher. Slimmer binaries → smaller container images, faster cold starts.
-opt-level = "z"
+# Opening a store runs PBKDF2 four times, and every token refresh opens one.
+# At "z", `inspect-store` on two devices takes about twice as long.
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
@@ -202,3 +204,5 @@ pbkdf2.opt-level = 3
 hmac.opt-level = 3
 sha2.opt-level = 3
 digest.opt-level = 3
+# The generic PBKDF2 code is compiled in the crate that calls it.
+matrix-sdk-store-encryption.opt-level = 3

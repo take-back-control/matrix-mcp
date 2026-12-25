@@ -102,6 +102,9 @@ const KEY_BACKUP_MAX_ROOMS: usize = 200;
 /// the whole backfill task.
 const KEY_BACKUP_ROOM_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long `/setup` waits for the homeserver's word on the cached token.
+const BEARER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Shared state for the /setup handlers. Cheap to clone — Arc inside.
 #[derive(Clone)]
 pub struct SetupState {
@@ -453,41 +456,34 @@ pub async fn form(
         .clients
         .cached_devices(&session.mxid, &session.mas_subject)
         .await;
-    let device = match choose_setup_device(&devices, query.device.as_deref()) {
-        Ok(device) => Some(device),
-        Err(SetupDevice::Ambiguous(many)) => return choose_device_page(&session.mxid, &many),
-        Err(SetupDevice::NotCached(_) | SetupDevice::NoneCached) => None,
-    };
     // Refuse **before** the key form rather than after the paste. Finding out
     // that the session is dead while the key is still in the clipboard is the
     // difference between a fix and a better error message.
-    let cached = match &device {
-        Some(device) => {
-            state
-                .clients
-                .get_if_cached(
-                    &crate::matrix_client::ClientKey {
-                        mxid: session.mxid.clone(),
-                        device_id: device.clone(),
-                    },
-                    &session.mas_subject,
-                )
-                .await
+    let device = match choose_setup_device(&devices, query.device.as_deref()) {
+        Ok(device) => device,
+        Err(SetupDevice::Ambiguous(many)) => return choose_device_page(&session.mxid, &many),
+        Err(SetupDevice::NotCached(_) | SetupDevice::NoneCached) => {
+            return error_page(StatusCode::PRECONDITION_REQUIRED, NO_CLIENT);
         }
-        None => None,
     };
-    let live = match &cached {
-        Some(client) => cached_bearer_is_live(client).await,
-        None => false,
+    let key = crate::matrix_client::ClientKey {
+        mxid: session.mxid.clone(),
+        device_id: device,
     };
-    if setup_gate(cached.is_some(), live) == SetupGate::BearerDead {
-        warn!("setup: refusing the key form, cached bearer is dead");
-        return error_page(StatusCode::PRECONDITION_REQUIRED, CONNECTOR_BEARER_DEAD);
+    let Some(client) = state
+        .clients
+        .get_if_cached(&key, &session.mas_subject)
+        .await
+    else {
+        return error_page(StatusCode::PRECONDITION_REQUIRED, NO_CLIENT);
+    };
+    if let Some((status, message, _)) = bearer_refusal(probe_bearer(&client).await) {
+        return error_page(status, message);
     }
     Html(form_html(
         &session.mxid,
         &session.csrf_token,
-        device.as_deref().unwrap_or(""),
+        &key.device_id,
     ))
     .into_response()
 }
@@ -598,30 +594,15 @@ pub async fn recover(
     }
     if chosen.is_err() {
         span.record("outcome", "precondition");
-        return error_page(
-            StatusCode::PRECONDITION_REQUIRED,
-            "matrix-mcp's Matrix client isn't built yet for your account. \
-             In claude.ai, run any matrix-mcp tool — e.g. ask Claude to use \
-             `list_joined_rooms` — then return here to /setup and try again. \
-             (Why: /setup imports your cross-signing keys into the same SDK \
-             instance claude.ai's connector uses. If claude.ai hasn't \
-             triggered the client to be built yet, /setup has nothing to \
-             attach the keys to. \
-             \
-             Most likely cause: claude.ai's connector is holding a revoked \
-             bearer (typical after signing out the matrix-mcp device in \
-             Element) and is silently failing every tool call. Go to \
-             claude.ai → Settings → Connectors → remove and re-add \
-             \"claude.ai Matrix\", then re-run a tool, then come back here.)",
-        );
+        return error_page(StatusCode::PRECONDITION_REQUIRED, NO_CLIENT);
     }
 
     // Use the cached client, which holds claude.ai's device-bound bearer; the
     // import needs a device-scoped session. `for_user` with `/setup`'s own
     // unbound token would replace that client.
     //
-    // The `else` branch is reached only when a concurrent call evicted the
-    // client after the `contains()` check above.
+    // The `else` branch is reached only when the client was removed after the
+    // check above.
     let client_key = crate::matrix_client::ClientKey {
         mxid: session.mxid.clone(),
         device_id: chosen.unwrap_or_default(),
@@ -631,28 +612,23 @@ pub async fn recover(
         .get_if_cached(&client_key, &session.mas_subject)
         .await
     else {
-        return error_page(
-            StatusCode::PRECONDITION_REQUIRED,
-            "matrix-mcp's Matrix client was evicted between the \
-             precondition check and this call. Run any matrix-mcp \
-             tool in claude.ai and try /setup again.",
-        );
+        return error_page(StatusCode::PRECONDITION_REQUIRED, NO_CLIENT);
     };
 
     // The form is gated on this too, so reaching it here means the session died
     // in between.
-    if setup_gate(true, cached_bearer_is_live(&client).await) == SetupGate::BearerDead {
-        span.record("outcome", "bearer_dead");
+    if let Some((status, message, reason)) = bearer_refusal(probe_bearer(&client).await) {
+        span.record("outcome", reason);
         audit::setup_event(
             "setup_recover",
             Some(&session.mxid),
             outcome::ERROR,
             SetupExtras {
-                error_class: Some("bearer_dead"),
+                error_class: Some(reason),
                 ..SetupExtras::default()
             },
         );
-        return error_page(StatusCode::PRECONDITION_REQUIRED, CONNECTOR_BEARER_DEAD);
+        return error_page(status, message);
     }
 
     match client.encryption().recovery().recover(&key).await {
@@ -852,9 +828,9 @@ pub async fn recover(
 
 /// How a failed recovery import should be reported.
 ///
-/// A dead access token must not be blamed on the recovery key: the key is used
-/// client-side against Secret Storage and never reaches the homeserver as a
-/// token, so `M_UNKNOWN_TOKEN` cannot be caused by one.
+/// A dead access token must not be blamed on the recovery key: the key only
+/// opens Secret Storage in this process and never reaches the homeserver, so
+/// `M_UNKNOWN_TOKEN` cannot be caused by one.
 ///
 /// Only one class is claimed with confidence. Everything else says so rather
 /// than guessing, which is worth more than a plausible attribution: a wrong
@@ -872,8 +848,9 @@ fn recover_failure_page(error: &str) -> (StatusCode, String) {
             StatusCode::UNAUTHORIZED,
             format!(
                 "The Matrix session this deployment holds has expired, so the keys could \
-                 not be imported. This is not about the recovery key you pasted: that key \
-                 is used here in the browser and never sent to the server as a token. \
+                 not be imported. This is not about the recovery key you pasted: matrix-mcp \
+                 used it in memory only, did not store it and did not send it to the \
+                 homeserver. \
                  Make one tool call from the client that mounts this server, which \
                  refreshes the session, then try again. If that does not help, sign in \
                  again from /setup. The server said: {error}"
@@ -894,43 +871,63 @@ fn recover_failure_page(error: &str) -> (StatusCode, String) {
     )
 }
 
-/// The instruction a dead connector bearer needs, in one place.
-///
-/// Shown both when no client is cached and when the cached one has a dead
-/// bearer.
+/// Shown when there is no client the keys could be imported into: no tool call
+/// yet, a restart, or an expired session whose client was removed.
+const NO_CLIENT: &str = "matrix-mcp has no active Matrix session for your account. In claude.ai, \
+    run any matrix-mcp tool, for example by asking Claude to use `list_joined_rooms`, then come \
+    back to /setup. (/setup imports your keys into the session that tool call opens. It cannot \
+    open one itself.) If the tool call fails, go to claude.ai, Settings, Connectors, remove the \
+    Matrix connector and add it again, then run the tool once more.";
+
+/// Shown when the homeserver rejects the token of the cached client.
 const CONNECTOR_BEARER_DEAD: &str = concat!(
     "matrix-mcp's Matrix session is no longer accepted by the homeserver, so there is ",
-    "nothing here that could import your keys. This is not about the recovery key: it ",
-    "is never sent to the server. ",
-    "One action fixes it, once: in claude.ai go to Settings, then Connectors, remove ",
-    "the claude.ai Matrix connector and add it again, then run any matrix-mcp tool ",
-    "(asking Claude for list_joined_rooms is enough) and come back here. ",
-    "Why only you can do that: the import needs a device-scoped session, and the only ",
-    "thing that issues one is claude.ai's own grant. This server cannot mint or refresh ",
-    "it on your behalf, which is why it asks rather than retrying. The typical cause is ",
-    "signing the matrix-mcp device out from Element, which revokes that bearer while ",
-    "everything here still looks healthy."
+    "nothing here that could import your keys. This is not about the recovery key. ",
+    "In claude.ai, run any matrix-mcp tool (asking Claude for list_joined_rooms is ",
+    "enough) and come back here: that renews an expired session. If the tool call ",
+    "fails, the session was revoked, typically by signing the matrix-mcp device out in ",
+    "Element. Then go to Settings, Connectors, remove the Matrix connector and add it ",
+    "again, and run the tool once more. ",
+    "This server cannot mint or refresh the session on your behalf."
 );
 
-/// What `/setup` should do about the client it found.
-///
-/// A free function because both call sites need a live client.
-#[derive(Debug, PartialEq, Eq)]
-enum SetupGate {
-    /// A cached client whose bearer the homeserver still accepts.
-    Proceed,
-    /// No client cached at all. Nothing to attach keys to.
-    NoClient,
-    /// A client is cached and its bearer is dead. Presence in the cache says
-    /// nothing about that.
-    BearerDead,
+/// Shown when the homeserver gave no answer about the token.
+const HOMESERVER_UNREACHABLE: &str = "The homeserver did not answer, so your keys cannot be \
+    imported right now. Your session and your recovery key are not the problem. Try again in a \
+    few minutes.";
+
+/// What the homeserver says about the cached client's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bearer {
+    Live,
+    /// Expired or revoked. Presence in the cache says nothing about that.
+    Dead,
+    /// No answer, or an error that is not about the token.
+    Unknown,
 }
 
-const fn setup_gate(cached: bool, bearer_live: bool) -> SetupGate {
-    match (cached, bearer_live) {
-        (false, _) => SetupGate::NoClient,
-        (true, false) => SetupGate::BearerDead,
-        (true, true) => SetupGate::Proceed,
+fn classify_whoami_error(error: &str) -> Bearer {
+    if crate::mcp::is_auth_expiry_signature(error) {
+        Bearer::Dead
+    } else {
+        Bearer::Unknown
+    }
+}
+
+/// The page and the audit reason that refuse an import, `None` for a live token.
+const fn bearer_refusal(bearer: Bearer) -> Option<(StatusCode, &'static str, &'static str)> {
+    match bearer {
+        Bearer::Live => None,
+        Bearer::Dead => Some((
+            StatusCode::PRECONDITION_REQUIRED,
+            CONNECTOR_BEARER_DEAD,
+            "bearer_dead",
+        )),
+        Bearer::Unknown => Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            HOMESERVER_UNREACHABLE,
+            "homeserver_unreachable",
+        )),
     }
 }
 
@@ -943,12 +940,18 @@ const fn setup_gate(cached: bool, bearer_live: bool) -> SetupGate {
 /// Rebuilding the client needs a device-bound bearer, and the only thing that
 /// issues one is claude.ai's own OAuth grant; `/setup`'s token is
 /// unbound. A retry here cannot succeed.
-async fn cached_bearer_is_live(client: &matrix_sdk::Client) -> bool {
-    match client.whoami().await {
-        Ok(_) => true,
-        Err(e) => {
-            warn!(error = %e, "setup: the cached client's bearer is not accepted");
-            false
+async fn probe_bearer(client: &matrix_sdk::Client) -> Bearer {
+    // The SDK retries an unreachable homeserver for longer than a browser waits.
+    match timeout(BEARER_PROBE_TIMEOUT, client.whoami()).await {
+        Err(_elapsed) => {
+            warn!("setup: the homeserver did not answer in time");
+            Bearer::Unknown
+        }
+        Ok(Ok(_)) => Bearer::Live,
+        Ok(Err(e)) => {
+            let bearer = classify_whoami_error(&e.to_string());
+            warn!(error = %e, ?bearer, "setup: the cached client's bearer could not be used");
+            bearer
         }
     }
 }
@@ -1240,40 +1243,170 @@ fn html_escape(s: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     #[test]
-    fn a_cached_client_with_a_dead_bearer_is_refused_not_proceeded() {
-        // The first column is only presence in the cache; it is not enough.
-        assert_eq!(setup_gate(true, true), SetupGate::Proceed);
-        assert_eq!(setup_gate(true, false), SetupGate::BearerDead);
-        assert_eq!(setup_gate(false, false), SetupGate::NoClient);
-        // A liveness answer about a client that does not exist decides
-        // nothing; the absence wins, or a probe failure on nothing would send
-        // someone to re-add a connector they have not yet used.
-        assert_eq!(setup_gate(false, true), SetupGate::NoClient);
+    fn only_a_rejected_token_is_reported_as_a_dead_session() {
+        assert_eq!(bearer_refusal(Bearer::Live), None);
+        for (error, page) in [
+            (
+                "[401 / M_UNKNOWN_TOKEN] Token is not active",
+                CONNECTOR_BEARER_DEAD,
+            ),
+            ("operation timed out", HOMESERVER_UNREACHABLE),
+            ("502 Bad Gateway", HOMESERVER_UNREACHABLE),
+        ] {
+            let (_, message, _) = bearer_refusal(classify_whoami_error(error)).unwrap();
+            assert_eq!(message, page, "{error}");
+        }
     }
 
     #[test]
-    fn the_dead_bearer_page_names_the_one_action_and_not_the_key() {
-        let m = CONNECTOR_BEARER_DEAD;
-        assert!(m.contains("Connectors"), "the one action is not named: {m}");
-        assert!(
-            m.contains("not about the recovery key"),
-            "it does not rule out the recovery key: {m}"
+    fn a_dead_session_asks_for_a_tool_call_before_a_new_connector() {
+        for m in [NO_CLIENT, CONNECTOR_BEARER_DEAD] {
+            let tool = m.find("run any matrix-mcp tool").expect("no tool call");
+            let readd = m.find("add it again").expect("no new connector");
+            assert!(tool < readd, "{m}");
+        }
+        assert!(CONNECTOR_BEARER_DEAD.contains("not about the recovery key"));
+        assert!(CONNECTOR_BEARER_DEAD.contains("cannot mint or refresh"));
+        assert!(!HOMESERVER_UNREACHABLE.contains("onnector"));
+    }
+
+    /// A homeserver on which a client can be built and can sync.
+    async fn homeserver() -> wiremock::MockServer {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let hs = MockServer::start().await;
+        for (at, answer) in [
+            ("versions", serde_json::json!({ "versions": ["v1.11"] })),
+            ("v3/keys/query", serde_json::json!({ "device_keys": {} })),
+            (
+                "v3/keys/upload",
+                serde_json::json!({ "one_time_key_counts": { "signed_curve25519": 50 } }),
+            ),
+            ("v3/sync", serde_json::json!({ "next_batch": "s1" })),
+        ] {
+            Mock::given(path(format!("/_matrix/client/{at}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(answer)
+                        .set_delay(Duration::from_millis(50)),
+                )
+                .mount(&hs)
+                .await;
+        }
+        hs
+    }
+
+    #[tokio::test]
+    async fn the_key_form_is_shown_only_when_the_key_could_be_used() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let hs = homeserver().await;
+        let root = tempfile::tempdir().unwrap();
+        let clients = MatrixClientCache::new(
+            hs.uri(),
+            crate::config::StoreConfig {
+                root: root.path().to_path_buf(),
+                pepper: "a".repeat(64),
+            },
         );
-        assert!(
-            m.contains("cannot mint or refresh"),
-            "it does not say why the server will not just retry: {m}"
+        let state = SetupState::new(
+            Config::new(
+                "https://mcp.example.org",
+                "https://auth.example.org/",
+                hs.uri(),
+                "example.org",
+                ([127, 0, 0, 1], 0).into(),
+            )
+            .unwrap(),
+            MasIntrospectionClient::new(
+                "https://auth.example.org",
+                "https://mcp.example.org".to_owned(),
+                "id".to_owned(),
+                "secret".to_owned(),
+                "example.org".to_owned(),
+            )
+            .unwrap(),
+            clients.clone(),
+            crate::key_backup_gate::KeyBackupGate::new(),
         );
-        // It must not send the user back to the same screen, which cannot help.
-        assert!(
-            !m.to_ascii_lowercase().contains("try again"),
-            "it sends the user back to the same screen: {m}"
+        state.sessions.write().await.insert(
+            "sid".to_owned(),
+            SetupSession {
+                mas_subject: "01JSUBJECT".to_owned(),
+                mxid: "@a:example.org".to_owned(),
+                csrf_token: "csrf".to_owned(),
+                created_at: Instant::now(),
+            },
         );
+        let page = async || {
+            let response = form(
+                State(state.clone()),
+                CookieJar::new().add(Cookie::new(SESSION_COOKIE, "sid")),
+                Query(DeviceQuery::default()),
+            )
+            .await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+
+        let (status, body) = page().await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+        assert!(!body.contains("recovery_key"), "{body}");
+
+        clients
+            .for_user(
+                &crate::mas::AuthenticatedIdentity {
+                    mas_subject: "01JSUBJECT".to_owned(),
+                    mxid: "@a:example.org".to_owned(),
+                    device_id: Some("DEVICE".to_owned()),
+                    raw_scope: None,
+                    exp: None,
+                },
+                "token",
+            )
+            .await
+            .unwrap();
+        for (answer, status, text) in [
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "user_id": "@a:example.org", "device_id": "DEVICE" }),
+                ),
+                StatusCode::OK,
+                "recovery_key",
+            ),
+            (
+                ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                    "errcode": "M_UNKNOWN_TOKEN", "error": "Token is not active"
+                })),
+                StatusCode::PRECONDITION_REQUIRED,
+                "no longer accepted",
+            ),
+            (
+                ResponseTemplate::new(404),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "did not answer",
+            ),
+        ] {
+            let whoami = Mock::given(path("/_matrix/client/v3/account/whoami"))
+                .respond_with(answer)
+                .mount_as_scoped(&hs)
+                .await;
+            let (got, body) = page().await;
+            assert_eq!(got, status, "{body}");
+            assert!(body.contains(text), "{body}");
+            drop(whoami);
+        }
     }
 
     #[test]
     fn a_dead_token_is_not_reported_as_a_bad_recovery_key() {
-        // A recovery key is used client-side against Secret Storage and never
-        // reaches the homeserver as a token, so it cannot cause this error.
+        // The recovery key never reaches the homeserver, so it cannot cause
+        // this error.
         let (status, msg) = recover_failure_page(
             "the server returned an error: [401 / M_UNKNOWN_TOKEN] Token is not active",
         );
@@ -1287,9 +1420,11 @@ mod tests {
             "it does not say the session expired: {msg}"
         );
         assert!(
-            msg.contains("never sent to the server as a token"),
+            msg.contains("did not send it to the homeserver"),
             "it does not say why the key cannot be the cause: {msg}"
         );
+        // The form posts the key to this server.
+        assert!(!msg.contains("browser"), "{msg}");
     }
 
     #[test]

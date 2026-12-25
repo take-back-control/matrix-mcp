@@ -16,21 +16,36 @@
 //! access tokens, room display names, or any other user-supplied
 //! free-form text. Same invariant as the Loki audit log in `audit.rs`.
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig as _;
 use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::Layer;
 
+static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
+
+/// Export the spans still queued. Called once, after the server has stopped.
+pub async fn shutdown() {
+    let Some(provider) = PROVIDER.get() else {
+        return;
+    };
+    // Blocks. One second, so that the drain before it and this stay below the
+    // 10 seconds `docker stop` waits.
+    let export = || provider.shutdown_with_timeout(Duration::from_secs(1));
+    if let Ok(Err(err)) = tokio::task::spawn_blocking(export).await {
+        eprintln!("matrix-mcp: could not export the last spans: {err}");
+    }
+}
+
 /// Try to build an OTLP tracing `Layer`.
 ///
 /// Returns `Some(layer)` when `OTEL_EXPORTER_OTLP_ENDPOINT` is set in
 /// the environment; `None` otherwise (no-op — local dev, CI).
 ///
-/// Registers a process-shutdown hook via `opentelemetry::global::
-/// set_tracer_provider` so in-flight spans are flushed before the
-/// binary exits (triggered by the existing SIGTERM/SIGINT handler in
-/// `main.rs`).
+/// [`shutdown`] exports the spans still queued when the server stops.
 ///
 /// Configuration failures (invalid endpoint, Tonic transport errors) are
 /// printed to stderr and swallowed: tracing is instrumentation, not
@@ -69,10 +84,7 @@ where
         .with_batch_exporter(exporter)
         .build();
 
-    // Register globally so `opentelemetry::global::shutdown_tracer_provider()`
-    // flushes the batch queue on process exit.
-    opentelemetry::global::set_tracer_provider(provider.clone());
-
     let tracer = provider.tracer("matrix-mcp");
+    let _ = PROVIDER.set(provider);
     Some(OpenTelemetryLayer::new(tracer))
 }

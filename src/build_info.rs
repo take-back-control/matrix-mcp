@@ -1,10 +1,7 @@
 //! Which release and which source revision this binary was built from.
 //!
-//! `Cargo.toml` says `0.0.1` and always has, so `CARGO_PKG_VERSION` names
-//! nothing. Before this module the MCP `serverInfo` said less than that: rmcp's
-//! `ServerInfo::new` fills it from `Implementation::from_build_env()`, whose
-//! `env!` calls expand inside rmcp, so every client was told it was talking to
-//! `rmcp 1.7.0`. Neither is evidence of what is running.
+//! `Cargo.toml`'s version is that of the last release, so it does not identify
+//! a build made between two releases.
 //!
 //! The identity is stamped at build time from two environment variables the
 //! Dockerfile sets from build args: `MATRIX_MCP_VERSION` (the release tag) and
@@ -135,7 +132,7 @@ mod tests {
     #[test]
     fn an_unstamped_build_says_so_rather_than_guessing() {
         // The two guesses available to a build with no stamp are both wrong:
-        // `CARGO_PKG_VERSION` is `0.0.1` forever, and rmcp's default is rmcp's
+        // `CARGO_PKG_VERSION` is the last release, and rmcp's default is rmcp's
         // own name and version.
         for info in [
             BuildInfo::from_stamps(None, None),

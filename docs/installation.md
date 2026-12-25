@@ -9,7 +9,9 @@ How to deploy matrix-mcp against your own MAS + Synapse.
 - A running Synapse homeserver with MAS as the OIDC provider
   (MSC3861 / MSC2967).
 - A pre-registered OAuth client in MAS for introspection.
-- Rust 1.96+ (for building) or Docker/Podman (for containers).
+- Rust 1.96+ (for building) or Docker/Podman (for containers). The published
+  image is `linux/amd64` only; on an ARM host build it with
+  `docker build -t matrix-mcp https://github.com/take-back-control/matrix-mcp.git`.
 
 ---
 
@@ -18,13 +20,22 @@ How to deploy matrix-mcp against your own MAS + Synapse.
 matrix-mcp uses this client for MAS's introspection endpoint and for the
 browser sign-in on `/setup`. It is a confidential client (has a secret).
 
-In your MAS config (or via the MAS admin API), register a client with:
+Add it to the `clients` list in your MAS config:
 
-- `client_id`: any opaque string, e.g. `matrix-mcp`
-- `client_secret`: `openssl rand -hex 32`
-- `client_auth_method`: `client_secret_basic`
-- `redirect_uris`: `https://matrix-mcp.example.com/setup/callback`
-  (`MATRIX_MCP_RESOURCE_URL` plus `/setup/callback`)
+```yaml
+clients:
+  - client_id: 0000000000000000000MTRXMCP
+    client_auth_method: client_secret_basic
+    client_secret: "your-secret-here"  # openssl rand -hex 32
+    redirect_uris:
+      # MATRIX_MCP_RESOURCE_URL plus /setup/callback
+      - https://matrix-mcp.example.com/setup/callback
+```
+
+MAS accepts only a ULID as `client_id`: 26 characters from `0-9` and `A-Z`
+without `I`, `L`, `O` and `U`, and the first one not above `7`. Any other value
+is a config error and MAS does not start, so run `mas-cli config check` before
+you restart it. You can use the id above.
 
 Keep the client_id and client_secret – they become `MATRIX_MCP_INTROSPECTION_CLIENT_ID`
 and `MATRIX_MCP_INTROSPECTION_CLIENT_SECRET`.
@@ -58,7 +69,7 @@ services:
       MATRIX_MCP_AUTHORIZATION_SERVER: https://matrixauthservice.example.com/
       MATRIX_MCP_HOMESERVER_URL: https://matrix.example.com
       MATRIX_MCP_SERVER_NAME: example.com
-      MATRIX_MCP_INTROSPECTION_CLIENT_ID: matrix-mcp
+      MATRIX_MCP_INTROSPECTION_CLIENT_ID: 0000000000000000000MTRXMCP
       MATRIX_MCP_INTROSPECTION_CLIENT_SECRET: your-secret-here
       MATRIX_MCP_STORE_DIR: /var/lib/matrix-mcp
       MATRIX_MCP_STORE_PEPPER: your-pepper-here
@@ -125,6 +136,10 @@ metadata:
   namespace: matrix-mcp
 spec:
   replicas: 1  # must be 1 – Olm single-writer constraint
+  # The default would start the new pod before the old one stops, and two
+  # pods writing one store corrupt its keys.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: matrix-mcp
@@ -159,7 +174,7 @@ spec:
             - name: MATRIX_MCP_SERVER_NAME
               value: "example.com"
             - name: MATRIX_MCP_INTROSPECTION_CLIENT_ID
-              value: "matrix-mcp"
+              value: "0000000000000000000MTRXMCP"
             - name: MATRIX_MCP_INTROSPECTION_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
@@ -199,8 +214,9 @@ spec:
 
 A reference Kubernetes deployment looks like:
 
-- A `Deployment` with `replicas: 1`, the matrix-mcp container image,
-  and a `PodDisruptionBudget minAvailable: 1`.
+- A `Deployment` with `replicas: 1`, `strategy: Recreate` and the matrix-mcp
+  container image. Do not add a `PodDisruptionBudget` with `minAvailable: 1`:
+  with one replica it blocks every node drain.
 - A `Service` exposing port 3000 (not 9090 — metrics stays internal).
 - An `Ingress` / Gateway-API `HTTPRoute` terminating TLS for your
   public matrix-mcp hostname, optionally with an IP-allowlist

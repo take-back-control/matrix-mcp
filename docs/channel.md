@@ -6,8 +6,15 @@ reacts to things happening while you are away from the terminal. `/channel`
 implements it for Matrix: message the account from your phone and it lands in
 the session's context; the agent answers in the room.
 
-Point a session at it — the token is any Matrix access token for the account,
-so a bot registered however you like works:
+Point a session at it. The header is static and cannot refresh, so the token has
+to be long-lived and bound to a device. The access token of a normal OAuth
+sign-in expires after minutes. MAS issues a token without an expiry:
+
+```sh
+mas-cli manage issue-compatibility-token <username> <device-id>
+```
+
+Choose a new device id for each session, for example `AGENT-CHANNEL-1`.
 
 ```json
 { "mcpServers": { "matrix": {
@@ -55,6 +62,10 @@ Messages that arrive while no session is listening are replayed when one
 attaches, watermarked by the account's own read receipt. The server never
 writes that receipt itself — it cannot observe delivery — so the agent
 acknowledges with `mark_read` and delivery is at-least-once.
+
+When the homeserver stops accepting the token, the session gets one last event
+that says so. Nothing arrives after it until the session reconnects with a valid
+token.
 
 **Approving tool calls from Matrix.** The channel mount also declares
 `claude/channel/permission`, so when a session on it hits a permission prompt
