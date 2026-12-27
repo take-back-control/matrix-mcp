@@ -61,7 +61,7 @@ use crate::channel::{
 use crate::content_sandbox;
 use crate::mas::AuthenticatedIdentity;
 use crate::matrix_client::MatrixClientCache;
-use crate::missing::missing_arguments;
+use crate::missing::{missing_arguments, short_errors};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
 use crate::url_safety;
@@ -7411,9 +7411,8 @@ impl ServerHandler for MatrixMcpService {
         ) {
             return Ok(answer.into());
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await
+        let call = ToolCallContext::new(self, request, context);
+        short_errors(self.tool_router.call(call).await)
     }
 
     async fn list_tools(

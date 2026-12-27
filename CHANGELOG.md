@@ -4,6 +4,12 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- An error no longer repeats an oversized argument in full.
+
 ## [0.13.0] - 2026-12-27
 
 ### Added
