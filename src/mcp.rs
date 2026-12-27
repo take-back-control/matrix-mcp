@@ -8930,7 +8930,9 @@ fn emit_tool_audit(
 fn structured_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolResult, ErrorData> {
     let json = serde_json::to_value(value)
         .map_err(|e| ErrorData::internal_error(format!("serialize tool result: {e}"), None))?;
-    Ok(rmcp::model::CallToolResult::structured(json))
+    Ok(rmcp::model::CallToolResult::structured(
+        crate::answer::without_empty_fields(json),
+    ))
 }
 
 fn missing_identity_err() -> ErrorData {

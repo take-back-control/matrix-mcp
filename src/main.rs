@@ -10,6 +10,7 @@
 //! `rmcp::transport::streamable_http_server::StreamableHttpService` behind
 //! the bearer-auth middleware.
 
+mod answer;
 mod audit;
 mod audit_room;
 mod auth;
