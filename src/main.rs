@@ -30,11 +30,14 @@ mod rate_limit;
 mod session;
 mod session_store;
 mod setup;
+mod start_page;
 mod store_layout;
 mod telemetry;
 mod token_introspect;
+mod tool_access;
 mod url_safety;
 mod verification_read;
+mod views;
 
 /// jemalloc instead of glibc malloc; see the `tikv-jemallocator` note in
 /// Cargo.toml for the measurement that motivated it.
@@ -52,6 +55,7 @@ use axum::http::{Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
 use rmcp::transport::streamable_http_server::session::store::SessionStore;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -93,6 +97,13 @@ async fn main() -> Result<()> {
         println!("{}", build_info::BuildInfo::current().cli_line());
         return Ok(());
     }
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("--check-config") => return check_config(),
+        Some(other) => anyhow::bail!(
+            "unknown option {other}; there are --check-config, --version and inspect-store"
+        ),
+    }
     init_tracing();
     // Purge freed pages from jemalloc's background threads rather than only
     // on the next allocation, so an idle process gives memory back too.
@@ -121,6 +132,30 @@ async fn main() -> Result<()> {
     let served = serve(listener, app, metrics_listener).await;
     telemetry::shutdown().await;
     served
+}
+
+/// Reads all settings, prints what they lead to and exits. Contacts nobody.
+#[allow(clippy::print_stdout)]
+fn check_config() -> Result<()> {
+    let cfg = Config::check_env()?;
+    let tools = MatrixMcpService::router(&cfg.tool_access)?.list_all();
+    println!("Settings are valid.");
+    println!(
+        "Address:    {}",
+        oauth_metadata::mcp_resource(&cfg.resource_url)
+    );
+    println!("Sign-in:    {}", cfg.authorization_server);
+    println!("Homeserver: {}", cfg.homeserver_url);
+    println!("Tools ({}):", tools.len());
+    for tool in tools {
+        let reads = tool.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
+        println!(
+            "  {} ({})",
+            tool.name,
+            if reads { "reads" } else { "changes data" }
+        );
+    }
+    Ok(())
 }
 
 /// Serves until SIGTERM or SIGINT, then lets running requests finish for up
@@ -201,6 +236,7 @@ fn build_app(cfg: Config) -> Result<Router> {
                 None
             }
         };
+    let tools = Arc::new(MatrixMcpService::router(&cfg.tool_access)?);
     Ok(build_router(
         cfg,
         auth_state,
@@ -213,6 +249,7 @@ fn build_app(cfg: Config) -> Result<Router> {
         tts,
         session_store,
         channel_registry,
+        &tools,
     ))
 }
 
@@ -233,6 +270,7 @@ fn service_factory(
     tts: Option<Arc<crate::config::TtsConfig>>,
     deployment: crate::mcp::Deployment,
     channel: Option<channel::ChannelRegistry>,
+    tools: Arc<ToolRouter<MatrixMcpService>>,
 ) -> impl Fn() -> Result<MatrixMcpService, std::io::Error> + Send + Sync + 'static {
     move || {
         let service = MatrixMcpService::new(
@@ -244,6 +282,7 @@ fn service_factory(
             key_backup_gate.clone(),
             tts.clone(),
             deployment.clone(),
+            Arc::clone(&tools),
         );
         Ok(match &channel {
             Some(registry) => service.into_channel_mode(registry.clone()),
@@ -265,6 +304,7 @@ fn build_router(
     tts: Option<Arc<crate::config::TtsConfig>>,
     session_store: Option<Arc<dyn SessionStore>>,
     channel_registry: channel::ChannelRegistry,
+    tools: &Arc<ToolRouter<MatrixMcpService>>,
 ) -> Router {
     // rmcp's StreamableHttpService is a tower::Service that handles all the
     // MCP transport details (initialize, tools/list, tools/call, SSE
@@ -332,6 +372,7 @@ fn build_router(
             tts.clone(),
             deployment.clone(),
             None,
+            Arc::clone(tools),
         ),
         Arc::new(session::CappedSessionManager::new()),
         http_config,
@@ -350,6 +391,7 @@ fn build_router(
             tts,
             deployment,
             Some(channel_registry),
+            Arc::new(MatrixMcpService::channel_router(tools)),
         ),
         Arc::new(session::CappedSessionManager::new()),
         channel_http_config,
@@ -405,6 +447,12 @@ fn build_router(
         .with_state(setup_state);
 
     Router::new()
+        .route(
+            "/",
+            get(start_page::show).with_state(start_page::StartPage::new(
+                &oauth_metadata::mcp_resource(&cfg.resource_url),
+            )),
+        )
         .route("/health", get(health))
         .route("/version", get(version))
         .route(
@@ -724,6 +772,9 @@ mod tests {
             None,
             session_store,
             channel::ChannelRegistry::new(),
+            &Arc::new(
+                MatrixMcpService::router(&crate::tool_access::ToolAccess::default()).unwrap(),
+            ),
         )
     }
 
@@ -2504,6 +2555,9 @@ mod http_diag_tests {
             None,
             None,
             channel::ChannelRegistry::new(),
+            &Arc::new(
+                MatrixMcpService::router(&crate::tool_access::ToolAccess::default()).unwrap(),
+            ),
         );
         (mas, router)
     }

@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::tool_access::ToolAccess;
+
 /// Public URL of this MCP server, used as the OAuth `resource` identifier
 /// (RFC 8707) and as the `resource` field in the protected-resource metadata
 /// document (RFC 9728).
@@ -189,6 +191,8 @@ pub struct Config {
     /// the default list; what rmcp enforces is
     /// [`Config::effective_allowed_origins`]. See [`ENV_ALLOWED_ORIGINS`].
     pub allowed_origins: Vec<String>,
+    /// Which tools are offered. See [`crate::tool_access`].
+    pub tool_access: ToolAccess,
     /// Temporary sanitized request metadata on `/mcp` and `/channel`.
     /// Off unless `MATRIX_MCP_HTTP_DIAG=1`. See [`crate::http_diag`].
     pub http_diag: bool,
@@ -320,6 +324,7 @@ impl Config {
             // run yet.
             device_id: "UNRESOLVED".to_owned(),
             allowed_origins: Vec::new(),
+            tool_access: ToolAccess::default(),
             http_diag: false,
             tts: None,
         })
@@ -388,6 +393,21 @@ impl Config {
     /// startup — we refuse to boot rather than silently fall back to a
     /// development default in production.
     pub fn from_env() -> Result<Self> {
+        Self::read_env(|store_root, bootstrap| {
+            crate::device_identity::resolve_device_id(store_root, bootstrap)
+                .context("resolve matrix device id")
+        })
+    }
+
+    /// Like [`Self::from_env`], but writes nothing: resolving the device id
+    /// creates it on a fresh volume.
+    pub fn check_env() -> Result<Self> {
+        Self::read_env(|_, _| Ok("UNRESOLVED".to_owned()))
+    }
+
+    fn read_env(
+        device_id: impl FnOnce(&std::path::Path, Option<&str>) -> Result<String>,
+    ) -> Result<Self> {
         let resource_url = require_env(ENV_RESOURCE_URL)?;
         let authorization_server = require_env(ENV_AUTH_SERVER_URL)?;
         let homeserver_url = require_env(ENV_HOMESERVER_URL)?;
@@ -413,9 +433,7 @@ impl Config {
         // random fallback on fresh PVC).
         let bootstrap_device_id =
             std::env::var(crate::device_identity::ENV_BOOTSTRAP_DEVICE_ID).ok();
-        let device_id =
-            crate::device_identity::resolve_device_id(&store_root, bootstrap_device_id.as_deref())
-                .context("resolve matrix device id")?;
+        let device_id = device_id(&store_root, bootstrap_device_id.as_deref())?;
         if pepper.len() < 32 {
             anyhow::bail!(
                 "{ENV_STORE_PEPPER} must be at least 32 bytes of high-entropy material \
@@ -447,6 +465,7 @@ impl Config {
         cfg.upload_max_bytes = parse_upload_max_bytes()?;
         cfg.trusted_proxy_hops = parse_trusted_proxy_hops()?;
         cfg.device_id = device_id;
+        cfg.tool_access = ToolAccess::from_env()?;
         cfg.allowed_origins = parse_allowed_origins(std::env::var(ENV_ALLOWED_ORIGINS).ok());
         cfg.http_diag = crate::http_diag::parse_enabled(
             std::env::var(crate::http_diag::ENV_HTTP_DIAG)
@@ -921,5 +940,40 @@ mod tests {
         assert!((parse_tts_exaggeration(Some("0.6")).unwrap() - 0.6).abs() < f32::EPSILON);
         assert!(parse_tts_exaggeration(Some("1.5")).is_err());
         assert!(parse_tts_exaggeration(Some("loud")).is_err());
+    }
+
+    /// Every setting in the code is in the README table, and the other way round.
+    #[test]
+    fn the_readme_lists_every_setting() {
+        let sources = [
+            include_str!("config.rs"),
+            include_str!("device_identity.rs"),
+            include_str!("http_diag.rs"),
+            include_str!("main.rs"),
+            include_str!("tool_access.rs"),
+        ];
+        let mut in_code: Vec<&str> = sources
+            .iter()
+            .flat_map(|source| source.split('"'))
+            .filter(|text| {
+                text.strip_prefix("MATRIX_MCP_").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                })
+            })
+            .collect();
+        in_code.retain(|name| !name.starts_with("MATRIX_MCP_TEST_"));
+        in_code.sort_unstable();
+        in_code.dedup();
+        let mut in_readme: Vec<&str> = include_str!("../README.md")
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("| `")?
+                    .split_once('`')
+                    .map(|(name, _)| name)
+            })
+            .filter(|name| name.starts_with("MATRIX_MCP_"))
+            .collect();
+        in_readme.sort_unstable();
+        assert_eq!(in_code, in_readme);
     }
 }

@@ -53,6 +53,7 @@ ARG MATRIX_MCP_REVISION=""
 
 # Now the real source.
 COPY src ./src
+COPY ui ./ui
 RUN cargo build --release --locked
 
 # Ask the binary what it was stamped with and refuse to ship it unless that

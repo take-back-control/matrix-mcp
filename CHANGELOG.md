@@ -4,6 +4,26 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Rooms, messages, threads and search results appear as a conversation in clients that support MCP Apps. Other clients get the same text as before.
+- `MATRIX_MCP_READ_ONLY`, `MATRIX_MCP_TOOLS` and `MATRIX_MCP_DISABLED_TOOLS` choose which tools the server offers, on `/mcp` and `/channel`.
+- `--check-config` checks the settings and prints which tools are on, without starting the server or writing to the store.
+- The server's address shows a page with instructions for connecting when opened in a browser.
+
+### Changed
+
+- The `/setup` pages are new: shorter, in light and dark, with the three steps shown.
+- The warning about tokens without an audience appears once per start instead of on every check.
+- An unknown command-line option stops the start.
+- A new session no longer builds the tool list again.
+
+### Security
+
+- The `/setup` pages forbid scripts, foreign content and framing by other sites, and are not cached.
+
 ## [0.12.0] - 2026-12-25
 
 ### Before you upgrade

@@ -62,7 +62,9 @@ use crate::content_sandbox;
 use crate::mas::AuthenticatedIdentity;
 use crate::matrix_client::MatrixClientCache;
 use crate::rate_limit::{Category, Limiter};
+use crate::tool_access::ToolAccess;
 use crate::url_safety;
+use crate::views;
 
 /// Deployment-specific strings the service puts in front of the model.
 #[derive(Debug, Clone)]
@@ -125,7 +127,7 @@ pub struct MatrixMcpService {
     channel: ChannelRegistry,
     /// Deployment-specific strings; see [`Deployment`].
     deployment: Deployment,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl std::fmt::Debug for MatrixMcpService {
@@ -145,6 +147,7 @@ impl MatrixMcpService {
         key_backup_gate: crate::key_backup_gate::KeyBackupGate,
         tts: Option<Arc<crate::config::TtsConfig>>,
         deployment: Deployment,
+        tool_router: Arc<ToolRouter<Self>>,
     ) -> Self {
         Self {
             clients,
@@ -157,30 +160,49 @@ impl MatrixMcpService {
             mode: ServiceMode::Full,
             channel: ChannelRegistry::new(),
             deployment,
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 
-    /// Convert this instance into the `/channel` surface.
-    ///
-    /// Narrows the tool router to [`CHANNEL_TOOLS`] by removing every other
+    /// The tools the operator left on, each with its view.
+    pub fn router(access: &ToolAccess) -> anyhow::Result<ToolRouter<Self>> {
+        let mut router = Self::tool_router();
+        for name in access.switched_off(&router.list_all())? {
+            router.remove_route(&name);
+        }
+        for route in router.map.values_mut() {
+            views::attach(&mut route.attr);
+        }
+        Ok(router)
+    }
+
+    #[cfg(test)]
+    pub fn all_tools() -> Vec<rmcp::model::Tool> {
+        Self::tool_router().list_all()
+    }
+
+    /// Narrows a tool router to [`CHANNEL_TOOLS`] by removing every other
     /// route. Removal rather than an allowlist check at call time is
     /// deliberate: `#[tool_handler]` derives both `list_tools` and `call_tool`
     /// from this one router, so a tool that is not in the router can neither
     /// be advertised nor invoked, and the two can never drift apart.
-    #[must_use]
-    pub fn into_channel_mode(mut self, channel: ChannelRegistry) -> Self {
-        let names: Vec<String> = self
-            .tool_router
-            .list_all()
-            .into_iter()
-            .map(|t| t.name.to_string())
-            .collect();
-        for name in names {
-            if !CHANNEL_TOOLS.contains(&name.as_str()) {
-                self.tool_router.remove_route(&name);
+    pub fn channel_router(tools: &ToolRouter<Self>) -> ToolRouter<Self> {
+        let mut router = tools.clone();
+        for tool in tools.list_all() {
+            if !CHANNEL_TOOLS.contains(&tool.name.as_ref()) {
+                router.remove_route(&tool.name);
             }
         }
+        for route in router.map.values_mut() {
+            route.attr.meta = None;
+        }
+        router
+    }
+
+    /// Convert this instance into the `/channel` surface. Its tools come from
+    /// [`Self::channel_router`].
+    #[must_use]
+    pub fn into_channel_mode(mut self, channel: ChannelRegistry) -> Self {
         self.mode = ServiceMode::Channel;
         self.channel = channel;
         self
@@ -7362,6 +7384,28 @@ impl ServerHandler for MatrixMcpService {
         Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
     }
 
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        refuse_session_less(&context)?;
+        let views = match self.mode {
+            ServiceMode::Full => views::list(),
+            ServiceMode::Channel => Vec::new(),
+        };
+        Ok(rmcp::model::ListResourcesResult::with_all_items(views))
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        refuse_session_less(&context)?;
+        Ok(rmcp::model::ReadResourceResult::new(vec![views::read(&request.uri)?]).into())
+    }
+
     /// Clients that probe with `server/discover` fall back to `initialize` only
     /// when the method is unknown. Do not narrow `supported_protocol_versions`:
     /// rmcp would then answer the probe with a version error before this runs.
@@ -7375,7 +7419,12 @@ impl ServerHandler for MatrixMcpService {
     fn get_info(&self) -> ServerConfig {
         match self.mode {
             ServiceMode::Full => {
-                ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                let mut capabilities = ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_resources()
+                    .build();
+                capabilities.extensions = Some(views::extensions());
+                ServerConfig::new(capabilities)
                     .with_server_info(crate::build_info::BuildInfo::current().server_info())
                     .with_instructions(format!(
                         "Matrix MCP server for {}. Reads, sends, and (where \
@@ -9204,6 +9253,7 @@ mod tests {
                 server_name: "example.org".to_owned(),
                 setup_url: String::new(),
             },
+            Arc::new(MatrixMcpService::router(&ToolAccess::default()).unwrap()),
         );
         let identity = AuthenticatedIdentity {
             mas_subject: "01JSUBJECT".to_owned(),

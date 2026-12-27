@@ -109,7 +109,7 @@ to MAS's token endpoint, so MAS issues tokens with no `aud` claim.
 
 ### Decision
 
-Accept tokens where `aud` is absent, emit a WARN log, and rely on two
+Accept tokens where `aud` is absent, emit a WARN log once per start, and rely on two
 compensating controls:
 
 1. **Matrix C-S API scope check**: the token must carry a

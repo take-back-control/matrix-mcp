@@ -270,7 +270,11 @@ impl MasIntrospectionClient {
                 });
             }
         } else {
-            warn!("MAS returned active token without aud claim; accepting");
+            // Every token of some clients lacks it, so one warning is enough.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                warn!("MAS returned active token without aud claim; accepting (said once)");
+            });
         }
 
         // Matrix scope enforcement:

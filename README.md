@@ -131,6 +131,10 @@ host with a reverse proxy see
 [`examples/docker-compose.yml`](examples/docker-compose.yml). Connecting from
 claude.ai step by step: [`docs/onboarding.md`](docs/onboarding.md).
 
+Clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
+show rooms, messages and search results as a conversation. The view is a
+static page without network access; other clients get the same result as text.
+
 ## Connecting a client
 
 | Client | How |
@@ -173,6 +177,9 @@ not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
 | `MATRIX_MCP_INTROSPECTION_CLIENT_SECRET` | yes | — | Its client secret. |
 | `MATRIX_MCP_STORE_DIR` | yes | — | Directory for the per-user encrypted stores. Persist it. |
 | `MATRIX_MCP_STORE_PEPPER` | yes | — | At least 32 bytes of random data. Losing or changing it makes every store unreadable. |
+| `MATRIX_MCP_READ_ONLY` | no | `false` | `true` offers only the tools that change nothing. |
+| `MATRIX_MCP_TOOLS` | no | all | Comma-separated tools to offer; `*` stands for any text, as in `list_*`. |
+| `MATRIX_MCP_DISABLED_TOOLS` | no | none | Comma-separated tools to switch off, also with `*`. Wins over the two settings above. A name that matches no tool stops startup. |
 | `MATRIX_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Listener for `/mcp`, `/channel`, `/setup`, `/health`. |
 | `MATRIX_MCP_METRICS_BIND_ADDR` | no | `$POD_IP:9090`, else `127.0.0.1:9090` | Listener for `/metrics`. |
 | `POD_IP` | no | — | Set by Kubernetes; used for the metrics default above. |
@@ -194,6 +201,14 @@ not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
 | `MATRIX_MCP_LOG_FORMAT` | no | compact | `json` for JSON log lines. |
 | `RUST_LOG` | no | `matrix_mcp=info,tower_http=info,axum=info,info` | Log filter. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | — | Enables OpenTelemetry trace export over gRPC, e.g. `http://otel-collector:4317`. `https://` is not supported. |
+
+A tool that is switched off is missing from the list and refused when called, on `/mcp` and `/channel`.
+
+To check your settings without starting the server:
+
+```sh
+docker run --rm --env-file .env ghcr.io/take-back-control/matrix-mcp:latest --check-config
+```
 
 ## Security
 

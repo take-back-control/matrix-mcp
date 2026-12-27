@@ -53,13 +53,13 @@
 //! and vice-versa.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use axum::Form;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
@@ -160,8 +160,7 @@ pub async fn index(State(state): State<SetupState>) -> impl IntoResponse {
     // placeholder if the configured URL has no parseable authority.
     let mas_host = parse_authority(&state.config.authorization_server)
         .unwrap_or_else(|| "your homeserver".to_owned());
-    let safe_host = html_escape(&mas_host);
-    Html(landing_html(&safe_host))
+    landing_page(&mas_host)
 }
 
 #[allow(clippy::unused_async)]
@@ -425,23 +424,17 @@ fn choose_device_page(mxid: &str, devices: &[String]) -> Response {
         let safe = html_escape(d);
         let _ = write!(
             out,
-            r#"<li><a class="btn" href="/setup/form?device={safe}">{safe}</a></li>"#
+            r#"<li><a href="/setup/form?device={safe}">{safe}</a></li>"#
         );
         out
     });
     let body = format!(
-        r"<h1>Which device?</h1>
-<p>Several devices of <code>{}</code> are connected to this server. Recovery
-imports the cross-signing keys into, and signs, exactly one of them. Pick the
-one you mean:</p>
-<ul>{items}</ul>",
+        r#"<h1>Which device?</h1>
+<p>Several devices of <code>{}</code> are connected to this server. Your keys go to one of them.</p>
+<ul class="devices">{items}</ul>"#,
         html_escape(mxid)
     );
-    (
-        StatusCode::CONFLICT,
-        Html(page("matrix-mcp — choose device", &body)),
-    )
-        .into_response()
+    page(StatusCode::CONFLICT, "Choose a device", Step::Key, &body)
 }
 
 pub async fn form(
@@ -480,12 +473,7 @@ pub async fn form(
     if let Some((status, message, _)) = bearer_refusal(probe_bearer(&client).await) {
         return error_page(status, message);
     }
-    Html(form_html(
-        &session.mxid,
-        &session.csrf_token,
-        &key.device_id,
-    ))
-    .into_response()
+    form_page(&session.mxid, &session.csrf_token, &key.device_id)
 }
 
 #[derive(Deserialize)]
@@ -806,7 +794,7 @@ pub async fn recover(
             let mut expired = Cookie::from(SESSION_COOKIE);
             expired.set_path("/setup");
             let cleared = jar.remove(expired);
-            (cleared, Html(SUCCESS_HTML)).into_response()
+            (cleared, success_page()).into_response()
         }
         Err(e) => {
             warn!(error = %e, "recovery import failed");
@@ -1084,43 +1072,63 @@ fn url_encode(s: &str) -> String {
 }
 
 // ---------- HTML ----------
-// Kept inline; the templates are short and dark-on-dark.
 
-fn page(title: &str, body: &str) -> String {
+const STYLE: &str = concat!(
+    include_str!("../ui/kit.css"),
+    include_str!("../ui/setup.css")
+);
+
+/// The pages run no script and load nothing. `no-store`: one of them names the
+/// account, and Back must not show a used form. `same-origin` keeps the
+/// `Origin` header on the form.
+static POLICY: LazyLock<String> = LazyLock::new(|| {
+    let style = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(STYLE.as_bytes()));
     format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>{title}</title>
-<style>
-  body {{ background:#111; color:#eee; font:14px/1.5 system-ui,sans-serif; max-width: 38rem; margin: 4rem auto; padding: 0 1rem; }}
-  h1 {{ font-size: 1.3rem; margin: 0 0 1rem; }}
-  p {{ color: #bbb; }}
-  code {{ background:#222; padding: 0 0.3em; border-radius: 3px; }}
-  label {{ display: block; margin: 1rem 0 0.25rem; color:#bbb; }}
-  input[type=password], input[type=text] {{
-    width: 100%; padding: 0.6rem; background:#1a1a1a; color:#eee;
-    border: 1px solid #333; border-radius: 4px; font-family: ui-monospace,monospace;
-    box-sizing: border-box;
-  }}
-  button, a.btn {{
-    display: inline-block; margin-top: 1.5rem; padding: 0.6rem 1.2rem;
-    background:#3a6df0; color:white; border:0; border-radius: 4px;
-    cursor: pointer; text-decoration: none; font: inherit;
-  }}
-  button:hover, a.btn:hover {{ background:#2a5dd0; }}
-  .err {{ color: #f88; background:#2a1010; padding: 0.6rem 0.8rem; border-radius: 4px; }}
-</style>
-</head>
-<body>
-{body}
-</body>
-</html>
-"#
+        "default-src 'none'; style-src 'sha256-{style}'; form-action 'self'; base-uri 'none'; \
+         frame-ancestors 'none'"
     )
+});
+
+/// Where the visitor is on the way through `/setup`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    SignIn,
+    Key,
+    Done,
+}
+
+fn page(status: StatusCode, title: &str, step: Step, body: &str) -> Response {
+    let steps: String = [
+        (Step::SignIn, "Sign in"),
+        (Step::Key, "Recovery key"),
+        (Step::Done, "Done"),
+    ]
+    .into_iter()
+    .flat_map(|(each, name)| {
+        let open = if each == step {
+            "<li aria-current=\"step\">"
+        } else {
+            "<li>"
+        };
+        [open, name, "</li>"]
+    })
+    .collect();
+    let html = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title} – matrix-mcp</title><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><style>{STYLE}</style></head><body><main><ol class="steps">{steps}</ol>
+{body}
+</main></body></html>"#
+    );
+    (
+        status,
+        [
+            (header::CONTENT_SECURITY_POLICY, POLICY.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "same-origin"),
+        ],
+        Html(html),
+    )
+        .into_response()
 }
 
 /// Best-effort `https://host:port/path` → `host[:port]` extraction.
@@ -1138,97 +1146,70 @@ fn parse_authority(url: &str) -> Option<String> {
     }
 }
 
-/// Render the landing-page HTML with the actual MAS authority
-/// substituted in. The whole template lives here as a function rather
-/// than a const so fork operators see their own MAS host name in the
-/// "you'll be redirected to …" copy.
-fn landing_html(mas_host_escaped: &str) -> String {
-    LANDING_HTML_TEMPLATE.replace("{{MAS_HOST}}", mas_host_escaped)
+fn landing_page(mas_host: &str) -> Response {
+    let host = html_escape(mas_host);
+    page(
+        StatusCode::OK,
+        "Encrypted rooms",
+        Step::SignIn,
+        &format!(
+            r#"<h1>Read encrypted rooms</h1>
+<p>With your Matrix recovery key, this server can read your encrypted rooms for your AI assistant. You do this once.</p>
+<p>You sign in at <code>{host}</code> and come back here.</p>
+<a class="go" href="/setup/login">Sign in</a>
+<p class="small">The recovery key is used once and not stored. The keys it opens are stored encrypted on this server.</p>"#
+        ),
+    )
 }
 
-const LANDING_HTML_TEMPLATE: &str = r#"<!doctype html><html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>matrix-mcp setup</title>
-<style>
-body { background:#111; color:#eee; font:14px/1.5 system-ui,sans-serif; max-width: 38rem; margin: 4rem auto; padding: 0 1rem; }
-h1 { font-size: 1.3rem; margin: 0 0 1rem; }
-p { color: #bbb; }
-code { background:#222; padding: 0 0.3em; border-radius: 3px; }
-a.btn { display:inline-block; margin-top:1.5rem; padding:0.6rem 1.2rem; background:#3a6df0; color:#fff; border-radius:4px; text-decoration:none; }
-a.btn:hover { background:#2a5dd0; }
-</style></head><body>
-<h1>matrix-mcp — unlock E2EE</h1>
-<p>Sign in once so matrix-mcp can import your cross-signing keys from
-Matrix Secret Storage. You'll be redirected to <code>{{MAS_HOST}}</code>
-to authenticate, then back here to paste your recovery key.</p>
-<p>The recovery key is used once and not stored on this server. The
-imported cross-signing private keys are encrypted at rest with a
-per-user key derived from a server-wide secret.</p>
-<a class="btn" href="/setup/login">Sign in</a>
-</body></html>"#;
-
-const SUCCESS_HTML: &str = r#"<!doctype html><html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>matrix-mcp — unlocked</title>
-<style>
-body { background:#111; color:#eee; font:14px/1.5 system-ui,sans-serif; max-width: 38rem; margin: 4rem auto; padding: 0 1rem; }
-h1 { font-size: 1.3rem; margin: 0 0 1rem; }
-p { color: #bbb; }
-code { background:#222; padding:0 0.3em; border-radius:3px; }
-</style></head><body>
-<h1>✓ Unlocked</h1>
-<p>Cross-signing private keys imported. matrix-mcp will self-sign its
-device on the next sync (≤30 s). Head back to claude.ai and call
-<code>verify_status</code> — it should now report
-<code>cross_signed: true</code>.</p>
-<p>Historical message decryption: matrix-mcp is now downloading your
-megolm session backup in the background — one request per encrypted
-room, up to 200 rooms. For a busy account this can take a minute or
-two. Re-running <code>read_recent_messages</code> on the same room a
-minute later should show previously-undecryptable history as
-<code>status: decrypted</code>.</p>
-<p>You can close this tab.</p>
-</body></html>"#;
-
-fn form_html(mxid: &str, csrf_token: &str, device: &str) -> String {
-    let mxid_safe = html_escape(mxid);
-    let device_safe = html_escape(device);
-    // csrf_token is random alphanumeric — no escaping needed, but use
-    // html_escape defensively in case the alphabet ever widens.
-    let csrf_safe = html_escape(csrf_token);
+fn success_page() -> Response {
     page(
-        "matrix-mcp — recovery key",
+        StatusCode::OK,
+        "Done",
+        Step::Done,
+        r#"<h1>Encrypted rooms are unlocked</h1>
+<p>Older messages follow in the background, which can take a few minutes with many rooms.</p>
+<p>To check, ask your assistant to call <code>verify_status</code> in about half a minute. It then says <code>cross_signed: true</code>.</p>
+<p class="small">You can close this page.</p>"#,
+    )
+}
+
+fn form_page(mxid: &str, csrf_token: &str, device: &str) -> Response {
+    let mxid = html_escape(mxid);
+    let device = html_escape(device);
+    let csrf = html_escape(csrf_token);
+    page(
+        StatusCode::OK,
+        "Recovery key",
+        Step::Key,
         &format!(
-            r#"<h1>Paste your recovery key</h1>
-<p>Signed in as <code>{mxid_safe}</code>. Paste the Matrix Secret
-Storage recovery key (the 48-character <code>Esso&nbsp;…</code> string)
-or the security passphrase you set up in Element X when you first
-enabled cross-signing.</p>
+            r#"<h1>Enter your recovery key</h1>
+<p>Signed in as <code>{mxid}</code>.</p>
 <form method="POST" action="/setup/recover" autocomplete="off">
-<input type="hidden" name="csrf_token" value="{csrf_safe}">
-<input type="hidden" name="device" value="{device_safe}">
-<label for="recovery_key">Recovery key</label>
-<input type="password" id="recovery_key" name="recovery_key" required autofocus
-       autocomplete="off" spellcheck="false" inputmode="text">
-<button type="submit">Unlock E2EE</button>
+<input type="hidden" name="csrf_token" value="{csrf}">
+<input type="hidden" name="device" value="{device}">
+<label for="recovery_key">Recovery key or security phrase</label>
+<input type="password" id="recovery_key" name="recovery_key" required autofocus autocomplete="off" spellcheck="false" aria-describedby="hint">
+<p class="small" id="hint">Element showed it when you set up secure backup. The key has 48 characters and often starts with <code>Es</code>.</p>
+<button class="go" type="submit">Unlock encrypted rooms</button>
 </form>
-<p style="margin-top:2rem;font-size:0.85rem;color:#888">The key is sent
-once to matrix-mcp over HTTPS and never logged, never stored. Only the
-derived cross-signing private keys are persisted, encrypted on disk.</p>"#
+<p class="small">The key is used once. It is not stored and not logged.</p>"#
         ),
     )
 }
 
 fn error_page(status: StatusCode, msg: &str) -> Response {
     let escaped = html_escape(msg);
-    let body = format!(
-        r#"<h1>Something went wrong</h1>
-<p class="err">{escaped}</p>
-<a class="btn" href="/setup">Start over</a>"#
-    );
-    (status, Html(page("matrix-mcp — error", &body))).into_response()
+    page(
+        status,
+        "Not finished",
+        Step::Key,
+        &format!(
+            r#"<h1>This did not work</h1>
+<p class="err" role="alert">{escaped}</p>
+<a class="go" href="/setup">Start again</a>"#
+        ),
+    )
 }
 
 fn html_escape(s: &str) -> String {
@@ -1513,9 +1494,43 @@ mod tests {
         assert_eq!(choose_setup_device(&[], None), Err(SetupDevice::NoneCached));
     }
 
-    #[test]
-    fn the_recover_form_carries_the_chosen_device() {
-        let html = form_html("@a:example.org", "csrf", "AGENTB-MCP01");
+    async fn text(page: Response) -> String {
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// The page takes a secret, so nothing may run in it, load into it or
+    /// frame it, and what it shows is text.
+    #[tokio::test]
+    async fn the_pages_run_nothing_and_escape_what_they_show() {
+        let evil = "<script>alert(1)</script>";
+        for page in [
+            landing_page(evil),
+            form_page(evil, evil, evil),
+            choose_device_page(evil, &[evil.to_owned()]),
+            error_page(StatusCode::BAD_REQUEST, evil),
+            success_page(),
+        ] {
+            let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(policy.starts_with("default-src 'none'; style-src 'sha256-"));
+            assert!(policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe"));
+            assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+            let html = text(page).await;
+            assert!(
+                !html.contains("<script") && !html.contains(" style="),
+                "{html}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recover_form_carries_the_chosen_device() {
+        let html = text(form_page("@a:example.org", "csrf", "AGENTB-MCP01")).await;
         assert!(html.contains(r#"name="device" value="AGENTB-MCP01""#));
     }
 

@@ -48,7 +48,7 @@ To unlock E2EE:
 4. Paste your Matrix Secret Storage recovery key (the 48-character
    string starting with `Esso…` that Element X showed you when you first
    enabled secure backup).
-5. Click "Unlock E2EE".
+5. Click "Unlock encrypted rooms".
 
 The success page confirms that matrix-mcp imported your cross-signing
 keys. It also starts downloading your megolm key backup in the background
