@@ -66,7 +66,7 @@ rand = "0.8"
 # Official MCP Rust SDK. `transport-streamable-http-server` umbrella enables
 # session manager + http transport + worker bits we need to mount the service
 # via `axum::Router::nest_service("/mcp", ...)`.
-rmcp = { version = "3.9", features = ["transport-streamable-http-server"] }
+rmcp = { version = "3.17", features = ["transport-streamable-http-server"] }
 # rmcp's `SessionStore` trait (durable MCP sessions, see `session_store.rs`)
 # is declared with `#[async_trait::async_trait]`, so implementing it requires
 # the same macro. Already in the tree via rmcp; named here for the import path.
@@ -184,6 +184,9 @@ opt-level = 0
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+# Fires on every use of an rmcp `Peer`, which has a `Drop` since 3.17. Locks are
+# released with an explicit `drop`.
+significant_drop_tightening = "allow"
 unwrap_used = "deny"
 expect_used = "warn"
 panic = "warn"

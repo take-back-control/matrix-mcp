@@ -15,6 +15,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
 - The `/setup` pages are new: shorter, in light and dark, with the three steps shown.
 - The warning about tokens without an audience appears once per start instead of on every check.
 - An unknown command-line option stops the start.

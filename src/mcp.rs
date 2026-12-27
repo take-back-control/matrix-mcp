@@ -167,7 +167,8 @@ impl MatrixMcpService {
     /// The tools the operator left on, each with its view.
     pub fn router(access: &ToolAccess) -> anyhow::Result<ToolRouter<Self>> {
         let mut router = Self::tool_router();
-        for name in access.switched_off(&router.list_all())? {
+        let off = access.switched_off(&router.list_all())?;
+        for name in off {
             router.remove_route(&name);
         }
         for route in router.map.values_mut() {
