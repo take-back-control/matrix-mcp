@@ -197,10 +197,12 @@ pub fn attr_escape(s: &str) -> String {
 /// false positives low; expand cautiously as new attack shapes surface.
 pub fn is_suspicious(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
+    // A phrase can run over the end of a line.
+    let words = lower.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if INSTRUCTION_OVERRIDE_PHRASES
         .iter()
-        .any(|p| lower.contains(p))
+        .any(|p| words.contains(p))
     {
         return true;
     }
