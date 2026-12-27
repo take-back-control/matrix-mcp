@@ -17,6 +17,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- Every room, event and user id in the tool schemas says where it comes from.
 - A call that lacks arguments is told all of them at once, each with its description, instead of only the first name.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
 - Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.

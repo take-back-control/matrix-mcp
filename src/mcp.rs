@@ -462,6 +462,7 @@ lenient_u32_default!(
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReadRoomVerificationStateParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// Refuse larger rooms rather than truncating membership. Maximum 16.
     #[serde(default = "default_verification_member_limit")]
@@ -1473,7 +1474,9 @@ pub struct SendBulkResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RoomMembershipParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
+    /// User id such as `@alice:example.org`.
     pub user_id: String,
     /// Optional reason surfaced to the affected user and recorded in
     /// the room's audit log of membership transitions.
@@ -1489,6 +1492,7 @@ pub struct RoomMembershipResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RoomIdOnlyParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
 }
 
@@ -1503,7 +1507,9 @@ pub struct AdminGetPowerLevelsResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AdminSetPowerLevelParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
+    /// User id such as `@alice:example.org`.
     pub user_id: String,
     /// New integer level. The Matrix room creator is typically 100,
     /// moderator 50, default 0. Negative values are allowed by the
@@ -1519,7 +1525,9 @@ pub struct AdminSetPowerLevelResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RoomPinParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
+    /// Event id from `read_recent_messages`.
     pub event_id: String,
 }
 
@@ -1942,6 +1950,7 @@ pub struct GetUserReceiptsResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetEventReceiptsParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// The event id whose receipts you want to list.
     pub event_id: String,
@@ -1976,6 +1985,7 @@ pub struct GetEventReceiptsResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListThreadsParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// Maximum number of threads to return. Default 25, capped at
     /// 100.
@@ -2036,6 +2046,7 @@ pub struct ListThreadsResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetRoomStateParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// Matrix state event type to fetch (e.g. `m.room.name`,
     /// `m.room.topic`, `m.room.member`, `m.room.power_levels`,
@@ -2082,6 +2093,7 @@ pub struct GetRoomStateResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SetRoomTextParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// New value. For `set_room_name`: the new display name string.
     /// For `set_room_topic`: the new topic. Empty string clears
@@ -2143,6 +2155,7 @@ pub struct GetAccountDataResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SetAccountDataParams {
+    /// Event type such as `m.direct`.
     pub event_type: String,
     /// New account-data content as JSON. Replaces the previous
     /// content for this `event_type` atomically. Pass `{}` to clear
@@ -2334,6 +2347,7 @@ pub struct UnreadSummaryResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MarkReadParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// Event id to mark as read. If omitted, the latest event in the
     /// room (per the SDK's cached `latest_event`) is used.
@@ -2349,7 +2363,9 @@ pub struct MarkReadResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SendReactionParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
+    /// Event id from `read_recent_messages`.
     pub event_id: String,
     /// Reaction key — usually a single emoji (`"👍"`), but Matrix lets
     /// it be any short string. Be respectful: this is sent in cleartext
@@ -2366,7 +2382,9 @@ pub struct SendReactionResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RedactMessageParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
+    /// Event id from `read_recent_messages`.
     pub event_id: String,
     /// Optional human-readable reason. Stored on the redaction event
     /// and visible to other clients (including bridged ones).
@@ -2395,6 +2413,7 @@ pub struct JoinRoomResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LeaveRoomParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
 }
 
@@ -2405,6 +2424,7 @@ pub struct LeaveRoomResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct InviteUserParams {
+    /// Room id from `list_joined_rooms`.
     pub room_id: String,
     /// MXID to invite, e.g. `@alice:example.com`.
     pub mxid: String,
