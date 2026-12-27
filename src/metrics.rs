@@ -185,6 +185,16 @@ pub static SELF_HEAL_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("register client_cache_self_heal_total once")
 });
 
+pub static MISSING_AUDIENCE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec_with_registry!(
+        "matrix_mcp_tokens_without_audience_total",
+        "Active tokens without an aud claim. Labels: outcome (accepted|refused).",
+        &["outcome"],
+        prometheus::default_registry()
+    )
+    .expect("register tokens_without_audience_total once")
+});
+
 /// Initialize all metrics. Idempotent — `LazyLock` ensures
 /// registration only happens once. Call this once at startup so the
 /// scraped `/metrics` text always lists the families even before
@@ -194,6 +204,7 @@ pub fn init() {
     LazyLock::force(&TOOL_LATENCY_SECONDS);
     LazyLock::force(&INTROSPECT_TOTAL);
     LazyLock::force(&INTROSPECT_LATENCY_SECONDS);
+    LazyLock::force(&MISSING_AUDIENCE_TOTAL);
     LazyLock::force(&SETUP_EVENTS_TOTAL);
     LazyLock::force(&ACTIVE_CLIENTS);
     LazyLock::force(&SELF_HEAL_COUNTER);
@@ -215,6 +226,11 @@ pub fn record_introspect(outcome: &str, elapsed: Duration) {
     INTROSPECT_LATENCY_SECONDS
         .with_label_values(&[outcome])
         .observe(elapsed.as_secs_f64());
+}
+
+/// Count a token that names no audience.
+pub fn record_missing_audience(outcome: &str) {
+    MISSING_AUDIENCE_TOTAL.with_label_values(&[outcome]).inc();
 }
 
 /// Record a `/setup` flow step.

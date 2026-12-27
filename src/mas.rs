@@ -123,6 +123,8 @@ pub struct MasIntrospectionClient {
     /// `username` claim. E.g. `example.com` (not the homeserver
     /// URL — that's a separate concept).
     server_name: String,
+    /// Refuse tokens without `aud`. See [`Self::require_audience`].
+    require_audience: bool,
     cache: Arc<RwLock<HashMap<[u8; 32], CacheEntry>>>,
 }
 
@@ -131,6 +133,8 @@ struct CacheEntry {
     identity: AuthenticatedIdentity,
     expires_at: Instant,
 }
+
+static NO_AUDIENCE_SAID: std::sync::Once = std::sync::Once::new();
 
 impl MasIntrospectionClient {
     /// Build a client. The introspection URL is derived from the
@@ -176,8 +180,16 @@ impl MasIntrospectionClient {
             client_id,
             client_secret,
             server_name,
+            require_audience: false,
             cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Whether a token without an `aud` claim is refused instead of accepted.
+    #[must_use]
+    pub const fn require_audience(mut self, required: bool) -> Self {
+        self.require_audience = required;
+        self
     }
 
     /// Validate a bearer token. Returns `Ok(Some(identity))` on success,
@@ -269,10 +281,16 @@ impl MasIntrospectionClient {
                     expected: self.expected_audiences.join(", "),
                 });
             }
+        } else if self.require_audience {
+            crate::metrics::record_missing_audience("refused");
+            span.record("outcome", "audience_missing");
+            return Err(IntrospectionError::AudienceMismatch {
+                expected: self.expected_audiences.join(", "),
+            });
         } else {
+            crate::metrics::record_missing_audience("accepted");
             // Every token of some clients lacks it, so one warning is enough.
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
+            NO_AUDIENCE_SAID.call_once(|| {
                 warn!("MAS returned active token without aud claim; accepting (said once)");
             });
         }
@@ -550,6 +568,25 @@ mod tests {
             .await;
         let client = client_against(&mock.uri());
         assert!(client.introspect("xxx").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_without_audience_is_refused_only_on_request() {
+        let mock = MockServer::start().await;
+        let mut body = active_response_body("unused");
+        body.as_object_mut().unwrap().remove("aud");
+        Mock::given(method("POST"))
+            .and(path("/oauth2/introspect"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&mock)
+            .await;
+        let client = client_against(&mock.uri());
+        assert!(client.introspect("t").await.unwrap().is_some());
+        let strict = client_against(&mock.uri()).require_audience(true);
+        assert!(matches!(
+            strict.introspect("t").await,
+            Err(IntrospectionError::AudienceMismatch { .. })
+        ));
     }
 
     #[tokio::test]

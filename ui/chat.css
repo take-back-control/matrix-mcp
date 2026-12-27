@@ -1,7 +1,7 @@
 .day{margin:18px 0 6px;font-size:13px;color:var(--fg2);text-align:center}
 .c{display:grid;grid-template-columns:30px minmax(0,1fr);gap:0 10px;padding:3px 0}.c.first{padding-top:12px}
 .av{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:13px;font-weight:650;background:var(--tint);color:var(--accent)}
-.who{display:flex;gap:8px;align-items:baseline;min-width:0}.who b{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.who time{color:var(--fg2);font-size:13px;flex:none;font-variant-numeric:tabular-nums}
+.who{display:flex;gap:8px;align-items:baseline;min-width:0}.who b{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.who small{color:var(--fg2);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.in{color:var(--fg2);font-size:13px;overflow-wrap:anywhere}.who time{color:var(--fg2);font-size:13px;flex:none;font-variant-numeric:tabular-nums}
 .say{white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch;user-select:text}.say.off{color:var(--fg2);font-style:italic}
 .re{border-left:2px solid var(--line);padding-left:10px;color:var(--fg2);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}.tags span{border:1px solid var(--line);border-radius:12px;padding:1px 9px;font-size:13px;color:var(--fg2)}

@@ -10,12 +10,15 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 - Rooms, messages, threads and search results appear as a conversation in clients that support MCP Apps. Other clients get the same text as before.
 - `MATRIX_MCP_READ_ONLY`, `MATRIX_MCP_TOOLS` and `MATRIX_MCP_DISABLED_TOOLS` choose which tools the server offers, on `/mcp` and `/channel`.
+- `MATRIX_MCP_REQUIRE_AUDIENCE=true` refuses access tokens that name no audience. The metric `matrix_mcp_tokens_without_audience_total` counts them.
+- Search results carry the room name when the server knows it.
 - `--check-config` checks the settings and prints which tools are on, without starting the server or writing to the store.
 - The server's address shows a page with instructions for connecting when opened in a browser.
 
 ### Changed
 
 - MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
+- Server addresses in the settings must not contain a user name or password.
 - The `/setup` pages are new: shorter, in light and dark, with the three steps shown.
 - The warning about tokens without an audience appears once per start instead of on every check.
 - An unknown command-line option stops the start.
@@ -23,6 +26,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Security
 
+- An edited message is flagged as suspicious when only its new text gives orders to an assistant.
 - The `/setup` pages forbid scripts, foreign content and framing by other sites, and are not cached.
 
 ## [0.12.0] - 2026-12-25

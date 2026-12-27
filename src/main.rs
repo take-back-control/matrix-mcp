@@ -146,6 +146,14 @@ fn check_config() -> Result<()> {
     );
     println!("Sign-in:    {}", cfg.authorization_server);
     println!("Homeserver: {}", cfg.homeserver_url);
+    println!(
+        "Voice:      {}",
+        if cfg.tts.is_some() {
+            "on"
+        } else {
+            "off (needs MATRIX_MCP_TTS_BASE_URL and MATRIX_MCP_TTS_BEARER_TOKEN)"
+        }
+    );
     println!("Tools ({}):", tools.len());
     for tool in tools {
         let reads = tool.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
@@ -187,7 +195,8 @@ fn build_app(cfg: Config) -> Result<Router> {
         creds.client_id,
         creds.client_secret,
         cfg.server_name.clone(),
-    )?;
+    )?
+    .require_audience(cfg.require_audience);
     let auth_state = AuthState {
         config: cfg.clone(),
         mas: mas.clone(),
@@ -209,7 +218,8 @@ fn build_app(cfg: Config) -> Result<Router> {
     let key_backup_gate = key_backup_gate::KeyBackupGate::new();
     let setup_state = setup::SetupState::new(
         cfg.clone(),
-        mas.clone(),
+        // This server asked for that token itself, so it needs no audience.
+        mas.clone().require_audience(false),
         clients.clone(),
         key_backup_gate.clone(),
     );
@@ -359,6 +369,7 @@ fn build_router(
                 .unwrap_or(&cfg.resource_url)
                 .trim_end_matches('/')
         ),
+        read_only: cfg.tool_access.read_only,
     };
     let session_pepper: Arc<str> = clients.pepper().into();
     let mcp_service = StreamableHttpService::new(

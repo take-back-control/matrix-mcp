@@ -34,6 +34,10 @@ services:
       MATRIX_MCP_INTROSPECTION_CLIENT_SECRET: ${MATRIX_MCP_INTROSPECTION_CLIENT_SECRET}
       MATRIX_MCP_STORE_DIR: /var/lib/matrix-mcp
       MATRIX_MCP_STORE_PEPPER: ${MATRIX_MCP_STORE_PEPPER}
+      # Optional: which tools are offered. Empty means all.
+      MATRIX_MCP_READ_ONLY: ${MATRIX_MCP_READ_ONLY:-}
+      MATRIX_MCP_TOOLS: ${MATRIX_MCP_TOOLS:-}
+      MATRIX_MCP_DISABLED_TOOLS: ${MATRIX_MCP_DISABLED_TOOLS:-}
     volumes:
       - matrix-mcp-store:/var/lib/matrix-mcp
     expose:

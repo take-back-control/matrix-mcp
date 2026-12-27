@@ -73,6 +73,9 @@ pub struct Deployment {
     pub server_name: String,
     /// Absolute URL of the browser `/setup` flow.
     pub setup_url: String,
+    /// Offer nothing that writes. The channel then relays no permission
+    /// prompts, because a relayed prompt is a message in a room.
+    pub read_only: bool,
 }
 
 /// Which surface this service instance serves.
@@ -1752,6 +1755,9 @@ const fn default_search_limit() -> u32 {
 pub struct SearchHit {
     pub event_id: Option<String>,
     pub room_id: String,
+    /// Name of the room, when this server knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
     pub sender: Option<String>,
     pub origin_server_ts: Option<u64>,
     /// Homeserver-computed relevance score; higher means closer match.
@@ -6264,9 +6270,16 @@ impl MatrixMcpService {
                         (Some(v.wrapped), v.suspicious)
                     });
 
+                    let room_name = matrix_sdk::ruma::RoomId::parse(&room_id_str)
+                        .ok()
+                        .and_then(|id| client.get_room(&id))
+                        .and_then(|room| room.cached_display_name())
+                        .map(|name| name.to_string());
+
                     SearchHit {
                         event_id,
                         room_id: room_id_str,
+                        room_name,
                         sender,
                         origin_server_ts,
                         rank: sr.rank,
@@ -7451,7 +7464,10 @@ impl ServerHandler for MatrixMcpService {
                     // key is what lets a reply approve a tool call. Present
                     // with an empty value, never `false` — clients before
                     // 2.1.234 read `false` as declared.
-                    experimental.insert(PERMISSION_CAPABILITY.to_owned(), serde_json::Map::new());
+                    if !self.deployment.read_only {
+                        experimental
+                            .insert(PERMISSION_CAPABILITY.to_owned(), serde_json::Map::new());
+                    }
                 }
                 ServerConfig::new(capabilities)
                     .with_server_info(crate::build_info::BuildInfo::current().server_info())
@@ -7539,7 +7555,7 @@ impl ServerHandler for MatrixMcpService {
         notification: rmcp::model::CustomNotification,
         context: rmcp::service::NotificationContext<RoleServer>,
     ) {
-        if self.mode != ServiceMode::Channel {
+        if self.mode != ServiceMode::Channel || self.deployment.read_only {
             return;
         }
         if notification.method != PERMISSION_REQUEST_NOTIFICATION {
@@ -8584,6 +8600,12 @@ pub fn read_events_from_chunk(
                     );
                     (Some(v.wrapped), v.suspicious)
                 });
+            // An edit carries its text twice, and a sender can make them differ.
+            let suspicious = suspicious
+                || value
+                    .pointer("/content/m.new_content/body")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(content_sandbox::is_suspicious);
 
             ReadEvent {
                 event_id: event_id_str,
@@ -9253,6 +9275,7 @@ mod tests {
             Deployment {
                 server_name: "example.org".to_owned(),
                 setup_url: String::new(),
+                read_only: false,
             },
             Arc::new(MatrixMcpService::router(&ToolAccess::default()).unwrap()),
         );

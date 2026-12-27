@@ -118,30 +118,11 @@ pub fn resolve_device_id(store_root: &Path, bootstrap_override: Option<&str>) ->
 
     // Path 2: bootstrap override (one-shot migration). If absent or
     // empty/whitespace-only, fall through to Path 3 (random).
-    let new_id =
-        if let Some(override_id) = bootstrap_override.map(str::trim).filter(|s| !s.is_empty()) {
-            if !validate_device_id(override_id) {
-                anyhow::bail!(
-                    "{ENV_BOOTSTRAP_DEVICE_ID}={override_id:?} is not a valid Matrix device id \
-                 (must be 1..={MAX_DEVICE_ID_LEN} ASCII alphanumeric / `-` / `_`)"
-                );
-            }
-            info!(
-                device_id = override_id,
-                source = "bootstrap-env",
-                "writing bootstrap device id to PVC for first time"
-            );
-            override_id.to_owned()
-        } else {
-            // Path 3: generate fresh.
-            let generated = generate_random_id();
-            info!(
-                device_id = %generated,
-                source = "generated",
-                "generated fresh random device id for this PVC"
-            );
-            generated
-        };
+    let (new_id, source) = check_bootstrap(bootstrap_override)?.map_or_else(
+        || (generate_random_id(), "generated"),
+        |id| (id.to_owned(), "bootstrap-env"),
+    );
+    info!(device_id = %new_id, source, "writing a new Matrix device id to the store");
 
     persist_atomic(&path, &new_id)?;
     Ok(new_id)
@@ -160,6 +141,18 @@ fn persist_atomic(path: &Path, content: &str) -> Result<()> {
     fs::rename(&tmp_path, path)
         .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()))?;
     Ok(())
+}
+
+/// The device id to adopt on a first start, if one is set.
+pub fn check_bootstrap(raw: Option<&str>) -> Result<Option<&str>> {
+    let id = raw.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = id.filter(|id| !validate_device_id(id)) {
+        anyhow::bail!(
+            "{ENV_BOOTSTRAP_DEVICE_ID}={id:?} is not a valid Matrix device id \
+             (must be 1..={MAX_DEVICE_ID_LEN} ASCII alphanumeric / `-` / `_`)"
+        );
+    }
+    Ok(id)
 }
 
 /// Returns true if `s` is a valid device id per our own rules:

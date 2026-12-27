@@ -54,7 +54,7 @@ tool call built, and returns HTTP 428 when there is none.
      `verify_status`, anything that actually queries Matrix state.
 3. **Browser → `https://<your-matrix-mcp-host>/setup`** → sign in
    → paste your Secret Storage recovery key → submit.
-4. Page reads ✓ Unlocked. Done.
+4. The page says "Encrypted rooms are unlocked". Done.
 
 If step 3 returns HTTP 428 ("matrix-mcp has no active Matrix session for your
 account"), go do step 2 first. This also happens after a server restart, or when

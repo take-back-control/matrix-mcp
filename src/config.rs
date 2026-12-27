@@ -100,6 +100,8 @@ const ENV_TRUSTED_PROXY_HOPS: &str = "MATRIX_MCP_TRUSTED_PROXY_HOPS";
 /// `MATRIX_MCP_ALLOWED_ORIGINS=https://claude.ai`. Setting the variable
 /// replaces the default list rather than extending it.
 const ENV_ALLOWED_ORIGINS: &str = "MATRIX_MCP_ALLOWED_ORIGINS";
+/// `true` refuses access tokens without an `aud` claim.
+const ENV_REQUIRE_AUDIENCE: &str = "MATRIX_MCP_REQUIRE_AUDIENCE";
 /// Base URL of an OpenAI-compatible TTS endpoint (Chatterbox /
 /// `POST /v1/audio/speech`). Optional — if unset, the
 /// `send_tts_voice_message` tool returns `invalid_params`.
@@ -193,6 +195,8 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Which tools are offered. See [`crate::tool_access`].
     pub tool_access: ToolAccess,
+    /// Refuse tokens that name no audience.
+    pub require_audience: bool,
     /// Temporary sanitized request metadata on `/mcp` and `/channel`.
     /// Off unless `MATRIX_MCP_HTTP_DIAG=1`. See [`crate::http_diag`].
     pub http_diag: bool,
@@ -325,6 +329,7 @@ impl Config {
             device_id: "UNRESOLVED".to_owned(),
             allowed_origins: Vec::new(),
             tool_access: ToolAccess::default(),
+            require_audience: false,
             http_diag: false,
             tts: None,
         })
@@ -402,7 +407,10 @@ impl Config {
     /// Like [`Self::from_env`], but writes nothing: resolving the device id
     /// creates it on a fresh volume.
     pub fn check_env() -> Result<Self> {
-        Self::read_env(|_, _| Ok("UNRESOLVED".to_owned()))
+        Self::read_env(|_, bootstrap| {
+            crate::device_identity::check_bootstrap(bootstrap)?;
+            Ok("UNRESOLVED".to_owned())
+        })
     }
 
     fn read_env(
@@ -466,6 +474,11 @@ impl Config {
         cfg.trusted_proxy_hops = parse_trusted_proxy_hops()?;
         cfg.device_id = device_id;
         cfg.tool_access = ToolAccess::from_env()?;
+        cfg.require_audience = match std::env::var(ENV_REQUIRE_AUDIENCE).as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("" | "false") => false,
+            Ok("true") => true,
+            _ => anyhow::bail!("{ENV_REQUIRE_AUDIENCE} must be true or false"),
+        };
         cfg.allowed_origins = parse_allowed_origins(std::env::var(ENV_ALLOWED_ORIGINS).ok());
         cfg.http_diag = crate::http_diag::parse_enabled(
             std::env::var(crate::http_diag::ENV_HTTP_DIAG)
@@ -622,6 +635,10 @@ fn require_env(key: &str) -> Result<String> {
 fn validate_url(url: &str, key: &str) -> Result<()> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         anyhow::bail!("{key} must be an absolute http(s) URL, got: {url}");
+    }
+    let host = url.split('/').nth(2).unwrap_or_default();
+    if host.contains('@') {
+        anyhow::bail!("{key} must not contain a user name or password");
     }
     Ok(())
 }

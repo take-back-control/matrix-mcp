@@ -171,7 +171,7 @@ pub async fn login(State(state): State<SetupState>, jar: CookieJar) -> Response 
         outcome = tracing::field::Empty
     );
     let Some(creds) = state.config.introspection.as_ref() else {
-        return error_page(
+        return sign_in_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "matrix-mcp has no introspection credentials configured; /setup is unavailable.",
         );
@@ -261,7 +261,7 @@ fn issuer_mismatch_page() -> Response {
         reason = "issuer_mismatch",
         "setup callback rejected"
     );
-    error_page(
+    sign_in_error(
         StatusCode::BAD_REQUEST,
         "The sign-in response came from an unexpected authorization server. \
          Start over from /setup.",
@@ -288,16 +288,16 @@ pub async fn callback(
     }
     if let Some(err) = &params.error {
         let desc = params.error_description.as_deref().unwrap_or("");
-        return error_page(
+        return sign_in_error(
             StatusCode::BAD_REQUEST,
             &format!("MAS returned an OAuth error: {err} — {desc}"),
         );
     }
     let Some(code) = params.code else {
-        return error_page(StatusCode::BAD_REQUEST, "Missing `code` in callback.");
+        return sign_in_error(StatusCode::BAD_REQUEST, "Missing `code` in callback.");
     };
     let Some(state_token) = params.state else {
-        return error_page(StatusCode::BAD_REQUEST, "Missing `state` in callback.");
+        return sign_in_error(StatusCode::BAD_REQUEST, "Missing `state` in callback.");
     };
 
     let verifier = jar
@@ -306,7 +306,7 @@ pub async fn callback(
         .filter(|(expected, _)| bool::from(expected.as_bytes().ct_eq(state_token.as_bytes())))
         .map(|(_, verifier)| verifier.to_owned());
     let Some(verifier) = verifier else {
-        return error_page(
+        return sign_in_error(
             StatusCode::BAD_REQUEST,
             "Unknown or expired state — start over from /setup.",
         );
@@ -339,7 +339,7 @@ pub async fn callback(
                         max_pending_sessions = SESSIONS_MAX_PENDING,
                         "rejecting setup callback because session map is full"
                     );
-                    return error_page(
+                    return sign_in_error(
                         StatusCode::TOO_MANY_REQUESTS,
                         "Too many active setup sessions. Wait 30 minutes and try again.",
                     );
@@ -368,7 +368,7 @@ pub async fn callback(
                     ..SetupExtras::default()
                 },
             );
-            let page = error_page(
+            let page = sign_in_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("Failed to complete sign-in: {e:#}"),
             );
@@ -1186,11 +1186,19 @@ fn form_page(mxid: &str, csrf_token: &str, device: &str) -> Response {
 }
 
 fn error_page(status: StatusCode, msg: &str) -> Response {
+    failure(status, Step::Key, msg)
+}
+
+fn sign_in_error(status: StatusCode, msg: &str) -> Response {
+    failure(status, Step::SignIn, msg)
+}
+
+fn failure(status: StatusCode, step: Step, msg: &str) -> Response {
     let escaped = html_escape(msg);
     page(
         status,
         "Not finished",
-        Step::Key,
+        step,
         &format!(
             r#"<h1>This did not work</h1>
 <p class="err" role="alert">{escaped}</p>

@@ -177,9 +177,10 @@ not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
 | `MATRIX_MCP_INTROSPECTION_CLIENT_SECRET` | yes | — | Its client secret. |
 | `MATRIX_MCP_STORE_DIR` | yes | — | Directory for the per-user encrypted stores. Persist it. |
 | `MATRIX_MCP_STORE_PEPPER` | yes | — | At least 32 bytes of random data. Losing or changing it makes every store unreadable. |
-| `MATRIX_MCP_READ_ONLY` | no | `false` | `true` offers only the tools that change nothing. |
+| `MATRIX_MCP_READ_ONLY` | no | `false` | `true` offers only the tools that change nothing. `/channel` then relays no permission prompts, because it would post them to a room. |
 | `MATRIX_MCP_TOOLS` | no | all | Comma-separated tools to offer; `*` stands for any text, as in `list_*`. |
 | `MATRIX_MCP_DISABLED_TOOLS` | no | none | Comma-separated tools to switch off, also with `*`. Wins over the two settings above. A name that matches no tool stops startup. |
+| `MATRIX_MCP_REQUIRE_AUDIENCE` | no | `false` | `true` refuses access tokens without an `aud` claim. Clients that do not name the server when they sign in then cannot connect. |
 | `MATRIX_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Listener for `/mcp`, `/channel`, `/setup`, `/health`. |
 | `MATRIX_MCP_METRICS_BIND_ADDR` | no | `$POD_IP:9090`, else `127.0.0.1:9090` | Listener for `/metrics`. |
 | `POD_IP` | no | — | Set by Kubernetes; used for the metrics default above. |
