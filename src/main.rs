@@ -26,6 +26,7 @@ mod mas;
 mod matrix_client;
 mod mcp;
 mod metrics;
+mod missing;
 mod oauth_metadata;
 mod rate_limit;
 mod session;

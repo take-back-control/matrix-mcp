@@ -61,6 +61,7 @@ use crate::channel::{
 use crate::content_sandbox;
 use crate::mas::AuthenticatedIdentity;
 use crate::matrix_client::MatrixClientCache;
+use crate::missing::missing_arguments;
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
 use crate::url_safety;
@@ -7384,6 +7385,12 @@ impl ServerHandler for MatrixMcpService {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         refuse_session_less(&context)?;
+        if let Some(answer) = missing_arguments(
+            self.tool_router.get(&request.name),
+            request.arguments.as_ref(),
+        ) {
+            return Ok(answer.into());
+        }
         self.tool_router
             .call(ToolCallContext::new(self, request, context))
             .await
