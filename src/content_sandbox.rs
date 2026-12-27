@@ -198,11 +198,13 @@ pub fn attr_escape(s: &str) -> String {
 pub fn is_suspicious(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     // A phrase can run over the end of a line, a heading with a colon cannot.
-    let words = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let join = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines = lower.lines().map(join).collect::<Vec<_>>().join("\n");
+    let words = join(&lower);
 
     if INSTRUCTION_OVERRIDE_PHRASES
         .iter()
-        .any(|p| if p.ends_with(':') { &lower } else { &words }.contains(p))
+        .any(|p| if p.ends_with(':') { &lines } else { &words }.contains(p))
     {
         return true;
     }
