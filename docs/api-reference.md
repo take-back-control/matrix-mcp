@@ -58,6 +58,16 @@ A space also has `"is_space": true`. Its rooms are in `get_space_hierarchy`.
 
 ---
 
+## read_message
+
+Read one event by `room_id` and `event_id`, such as a pinned message or the one
+in `in_reply_to`.
+
+**Category:** read  
+**Returns:** one event, as in `read_recent_messages`
+
+---
+
 ## read_recent_messages
 
 Read events from a Matrix room. By default this returns the latest page
@@ -107,7 +117,8 @@ next call. Repeat until `end_token` is `null` or the desired point is reached.
 Read `untrusted_body` rather than the raw body: injection markers in it are
 escaped. `suspicious` is true when the body looks like a prompt injection.
 For a message its sender corrected, `untrusted_body` has the current text and
-`edited` is `true`; `event` still has the original text.
+`edited` is `true`; `event` still has the original text. The correction itself is
+an event of its own, with the id of that message in `replaces`.
 
 ---
 

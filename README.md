@@ -53,6 +53,7 @@ stores:
 | `message_edit` | write · destructive · reaches others | Edit a previously-sent text message (new body replaces the original via m.replace). Images, files, audio and video cannot be edited. |
 | `message_forward` | write · additive · reaches others | Forward the text body of a message into another room (text only; media is not re-uploaded). |
 | `read_reactions` | read · reaches others | Read the reactions (m.annotation relations) on a Matrix event. |
+| `read_message` | read · reaches others | Read one message by its id. |
 | `read_recent_messages` | read · reaches others | Read recent events (newest first) from a Matrix room. |
 | `read_room_verification_state` | read | Read current joined-user IDs and encryption algorithm for one small room directly from the homeserver. |
 | `read_thread` | read · reaches others | Read events in a Matrix thread rooted at a given event id (newest first). |
@@ -60,7 +61,7 @@ stores:
 | `request_room_keys` | write · additive | Re-request missing megolm session keys for a Matrix room from server-side key backup. |
 | `room_ban` | write · destructive · reaches others | Ban a user from a Matrix room. |
 | `room_create` | write · additive · reaches others | Create a new Matrix room. |
-| `room_create_dm` | write · additive · reaches others | Create an encrypted 1:1 DM room with another Matrix user. |
+| `room_create_dm` | write · additive · reaches others | Get or create the encrypted direct chat with another Matrix user. |
 | `room_info` | read · reaches others | Return metadata about a joined Matrix room (name, topic, encryption, members, power level). |
 | `room_kick` | write · destructive · reaches others | Kick a user from a Matrix room. |
 | `room_members` | read · reaches others | List joined members of a Matrix room (mxid, display name, avatar, power level). |

@@ -1220,6 +1220,7 @@ mod tests {
         ("whoami", true, false, true, false),
         ("list_joined_rooms", true, false, true, true),
         ("read_recent_messages", true, false, true, true),
+        ("read_message", true, false, true, true),
         ("read_thread", true, false, true, true),
         ("read_reactions", true, false, true, true),
         ("send_text_message", false, false, false, true),

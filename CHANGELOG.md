@@ -4,6 +4,26 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- `read_message` reads one message by its id, such as a pinned one.
+- `list_joined_rooms` says with whom a direct chat is, and flags a suspicious name or topic.
+- `admin_get_power_levels` lists the creators of a room, who stand above every level in new rooms.
+
+### Changed
+
+- The id of a correction now stands for the message it corrects, in replies, reactions, pins, forwards and deletions. Before, a deletion could leave the older text standing. Corrections carry the id of their message as `replaces`.
+- `room_create_dm` returns an encrypted direct chat that is there already instead of making another one.
+- A call that lacks fields inside an object or a list is told all of them at once.
+
+### Fixed
+
+- `message_forward` and `search_messages` use the corrected text of a message.
+- Polls are read as text, and polls and the HTML form of a message are checked for injected instructions.
+- `send_bulk` sends once to a room that is listed twice.
+
 ## [0.14.0] - 2026-12-28
 
 ### Added
