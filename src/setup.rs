@@ -835,49 +835,36 @@ fn recover_failure_page(error: &str) -> (StatusCode, String) {
         return (
             StatusCode::UNAUTHORIZED,
             format!(
-                "The Matrix session this deployment holds has expired, so the keys could \
-                 not be imported. This is not about the recovery key you pasted: matrix-mcp \
-                 used it in memory only, did not store it and did not send it to the \
-                 homeserver. \
-                 Make one tool call from the client that mounts this server, which \
-                 refreshes the session, then try again. If that does not help, sign in \
-                 again from /setup. The server said: {error}"
+                "This server's connection to your homeserver has expired, so nothing was \
+                 changed. Your recovery key is not the problem; this server did not store it \
+                 and did not send it to the homeserver. Ask your assistant to do something in \
+                 Matrix, which renews the connection, then start again here. The homeserver \
+                 said: {error}"
             ),
         );
     }
     (
         StatusCode::BAD_REQUEST,
         format!(
-            "Couldn't import the cross-signing keys, and this page cannot tell you why. \
-             The server said: {error}. Two things it could be, and nothing here \
-             distinguishes them: the recovery key may not match the one Element X showed \
-             you when you first enabled cross-signing, or the import may have failed for \
-             a reason that has nothing to do with the key. Check the key first because it \
-             is the cheaper of the two, and if it is right, this is a defect worth \
-             reporting with the message above."
+            "Your keys could not be imported, and this page cannot tell you why. First check \
+             that this is your current recovery key. If it is, please report this as a bug, \
+             with this message: {error}"
         ),
     )
 }
 
 /// Shown when there is no client the keys could be imported into: no tool call
 /// yet, a restart, or an expired session whose client was removed.
-const NO_CLIENT: &str = "matrix-mcp has no active Matrix session for your account. In claude.ai, \
-    run any matrix-mcp tool, for example by asking Claude to use `list_joined_rooms`, then come \
-    back to /setup. (/setup imports your keys into the session that tool call opens. It cannot \
-    open one itself.) If the tool call fails, go to claude.ai, Settings, Connectors, remove the \
-    Matrix connector and add it again, then run the tool once more.";
+const NO_CLIENT: &str = "Your assistant is not connected to this server yet. Ask it to list your \
+    Matrix rooms, then start again here. If that fails, remove the Matrix connector in your \
+    assistant's settings, add it again and ask once more.";
 
 /// Shown when the homeserver rejects the token of the cached client.
-const CONNECTOR_BEARER_DEAD: &str = concat!(
-    "matrix-mcp's Matrix session is no longer accepted by the homeserver, so there is ",
-    "nothing here that could import your keys. This is not about the recovery key. ",
-    "In claude.ai, run any matrix-mcp tool (asking Claude for list_joined_rooms is ",
-    "enough) and come back here: that renews an expired session. If the tool call ",
-    "fails, the session was revoked, typically by signing the matrix-mcp device out in ",
-    "Element. Then go to Settings, Connectors, remove the Matrix connector and add it ",
-    "again, and run the tool once more. ",
-    "This server cannot mint or refresh the session on your behalf."
-);
+const CONNECTOR_BEARER_DEAD: &str = "Your homeserver no longer accepts this server's connection. \
+    This is not about the recovery key. Ask your assistant to list your Matrix rooms, which renews \
+    an expired connection, then start again here. If that fails, the device was signed out: \
+    remove the Matrix connector in your assistant's settings, add it again and ask once more. \
+    This server cannot renew the connection itself.";
 
 /// Shown when the homeserver gave no answer about the token.
 const HOMESERVER_UNREACHABLE: &str = "The homeserver did not answer, so your keys cannot be \
@@ -1242,12 +1229,12 @@ mod tests {
     #[test]
     fn a_dead_session_asks_for_a_tool_call_before_a_new_connector() {
         for m in [NO_CLIENT, CONNECTOR_BEARER_DEAD] {
-            let tool = m.find("run any matrix-mcp tool").expect("no tool call");
+            let tool = m.find("list your Matrix rooms").expect("no tool call");
             let readd = m.find("add it again").expect("no new connector");
             assert!(tool < readd, "{m}");
         }
         assert!(CONNECTOR_BEARER_DEAD.contains("not about the recovery key"));
-        assert!(CONNECTOR_BEARER_DEAD.contains("cannot mint or refresh"));
+        assert!(CONNECTOR_BEARER_DEAD.contains("cannot renew"));
         assert!(!HOMESERVER_UNREACHABLE.contains("onnector"));
     }
 
@@ -1365,7 +1352,7 @@ mod tests {
                     "errcode": "M_UNKNOWN_TOKEN", "error": "Token is not active"
                 })),
                 StatusCode::PRECONDITION_REQUIRED,
-                "no longer accepted",
+                "no longer accepts",
             ),
             (
                 ResponseTemplate::new(404),
