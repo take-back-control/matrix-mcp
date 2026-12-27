@@ -273,12 +273,12 @@ mod tests {
 
     #[test]
     fn configured_initialize_burst_and_refill_are_used() {
-        let l = InitializeLimiter::new(Duration::from_millis(20), 3);
+        let l = InitializeLimiter::new(Duration::from_secs(1), 3);
         for _ in 0..3 {
             l.check("same-bearer", Some("same-sub")).unwrap();
         }
         assert!(l.check("same-bearer", Some("same-sub")).is_err());
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(1100));
         l.check("same-bearer", Some("same-sub")).unwrap();
         assert!(l.check("same-bearer", Some("same-sub")).is_err());
     }
