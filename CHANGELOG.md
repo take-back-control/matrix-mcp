@@ -17,6 +17,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- The tool list is shorter: schemas no longer repeat names and empty defaults.
 - MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
 - Server addresses in the settings must not contain a user name or password.
 - The `/setup` pages are new: shorter, in light and dark, with the three steps shown.
