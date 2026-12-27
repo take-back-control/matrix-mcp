@@ -2281,6 +2281,7 @@ mod tests {
             is_thread_root: false,
             thread_event_count: None,
             untrusted_body: Some("wrapped fallback".to_owned()),
+            edited: None,
             suspicious: false,
         }
     }
@@ -3336,6 +3337,7 @@ mod tests {
             is_thread_root: false,
             thread_event_count: None,
             untrusted_body: None,
+            edited: None,
             suspicious: false,
         }
     }

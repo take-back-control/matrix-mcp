@@ -54,6 +54,8 @@ List Matrix rooms the authenticated user has joined.
 }
 ```
 
+A space also has `"is_space": true`. Its rooms are in `get_space_hierarchy`.
+
 ---
 
 ## read_recent_messages
@@ -104,6 +106,8 @@ next call. Repeat until `end_token` is `null` or the desired point is reached.
 `status` is one of `"plaintext"`, `"decrypted"`, `"unable_to_decrypt"`.
 Read `untrusted_body` rather than the raw body: injection markers in it are
 escaped. `suspicious` is true when the body looks like a prompt injection.
+For a message its sender corrected, `untrusted_body` has the current text and
+`edited` is `true`; `event` still has the original text.
 
 ---
 
@@ -139,7 +143,7 @@ Send a text message to a Matrix room. Body is rendered as Markdown for
 |---|---|---|---|
 | `room_id` | string | required | Matrix room id |
 | `body` | string | required | Message body (Markdown). Max 64 KiB. |
-| `reply_to_event_id` | string | `null` | Event to reply to. If it is in a thread, the reply goes to that thread. |
+| `reply_to_event_id` | string | `null` | Event to reply to. If it is in a thread or is its first message, the reply goes to that thread. |
 
 **Returns:**
 ```json
@@ -294,6 +298,9 @@ first).
 }
 ```
 
+`unread_messages` and `total_unread_messages` are lower limits: there can be
+more unread messages, not fewer.
+
 ---
 
 ## mark_read
@@ -396,6 +403,12 @@ power level is below the room's `redact` threshold, you get an error.
 { "event_id": "$redactionEvent:example.com" }
 ```
 
+The edits of the message by its own sender, and edits of these edits, are
+redacted too. `remaining_edits` lists those that could not be and still hold the
+text; redact each of them. `edits_unknown: true` means that the edits could not
+all be listed, for example because the message was already deleted or has ten or
+more edits.
+
 ---
 
 ## download_attachment
@@ -425,6 +438,10 @@ any media I/O.
   "filename": "screenshot.png"
 }
 ```
+
+For a PNG, JPEG, GIF or WebP picture, recognised by its first bytes, `content`
+holds an image block and a short text with name, type and size instead of a copy
+of this JSON.
 
 ---
 
@@ -550,3 +567,29 @@ vs. `invite` threshold).
   "mxid": "@alice:example.com"
 }
 ```
+
+---
+
+## users_search
+
+Find people by part of their display name or Matrix user id. An empty result may
+only mean that the homeserver does not show the person: a default Synapse lists
+only people who share a room with you or are in a public room.
+
+**Category:** read  
+**Params:**
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `query` | string | required | Part of a name or user id |
+| `limit` | integer | `10` | Max people. Capped at 50. |
+
+**Returns:**
+```json
+{
+  "users": [{ "user_id": "@alice:example.com", "display_name": "Alice" }],
+  "limited": false
+}
+```
+
+`limited` is true when there are more matches.

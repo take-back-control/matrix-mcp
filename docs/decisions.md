@@ -58,7 +58,8 @@ passphrase = HKDF-SHA256(
 
 MAS `sub` still travels with the authenticated identity and remains the stable
 identifier for controls that do not touch matrix-sdk device state, such as
-rate-limit buckets and key-backup cooldowns.
+rate-limit buckets. A key-backup pull writes into one device's store, so its
+cooldown is per subject and device.
 
 ### Consequences
 

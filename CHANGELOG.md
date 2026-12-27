@@ -4,10 +4,31 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
-## [Unreleased]
+## [0.14.0] - 2026-12-28
+
+### Added
+
+- `users_search` finds people by part of their name.
+- `invites_list` says who sent an invite and why.
+- `list_joined_rooms` marks spaces.
+- `download_attachment` hands out PNG, JPEG, GIF and WebP pictures as images the assistant can look at.
+
+### Changed
+
+- An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
 
 ### Fixed
 
+- `send_broadcast` skips rooms above `max_room_members`, spaces, and rooms whose size is unknown. Before, it sent to all of them.
+- `room_info` shows the number of members instead of 0, and `room_members` refuses rooms above 1000 members, as documented.
+- A reply to the first message of a thread goes into the thread.
+- Editing a message a second time with the id of the first edit changes the message.
+- Deleting an edited message deletes its edits too, also edits of edits. The answer names any that remain and says when it cannot tell, as for a message that was already deleted.
+- `read_recent_messages`, `read_thread` and `list_threads_in_room` show the current text of a corrected message and mark it as edited.
+- `get_unread_summary` no longer reports far too few unread messages.
+- The description of `get_event_receipts` says that an empty list does not mean unread.
+- A second device of the same user no longer waits for the first one's key backup download.
+- `invites_list` no longer calls encrypted rooms unencrypted.
 - An error no longer repeats an oversized argument in full.
 
 ## [0.13.0] - 2026-12-27

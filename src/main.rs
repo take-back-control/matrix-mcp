@@ -1264,6 +1264,7 @@ mod tests {
         ("me_set_displayname", false, true, true, true),
         ("me_set_avatar", false, true, true, true),
         ("users_get_profile", true, false, true, true),
+        ("users_search", true, false, true, true),
         ("search_messages", true, false, true, true),
         ("join_room", false, false, true, true),
         ("leave_room", false, true, false, true),

@@ -16,7 +16,7 @@
 //! `KeyBackupGate` is the single shared limiter every call site goes
 //! through:
 //!
-//! * **Per-room cooldown** — a pull for room R completed less than
+//! * **Per-room cooldown** — a pull by this device for room R completed less than
 //!   [`COOLDOWN`] ago short-circuits to `None`. Self-healing reads
 //!   (`spawn_key_backup_pull_if_needed`) get this for free; the
 //!   explicit `request_room_keys` tool surfaces the rejection so the
@@ -69,21 +69,26 @@ struct Inner {
     /// resource it protects (matrix-sdk crypto-store contention,
     /// Synapse `/room_keys` request budget) is shared.
     semaphore: Arc<Semaphore>,
-    /// Last successful pull time per (caller, room). The key
-    /// includes the caller's stable identifier (typically the MAS
-    /// subject, sometimes the MXID for `/setup/recover`) so that
-    /// one user's successful pull does not silently suppress
-    /// another user's recovery for the same shared encrypted room.
-    /// Bounded by number of distinct (user, room) pairs — small
+    /// Last successful pull time per (caller, room). The caller is a
+    /// [`caller_key`], so that one device's successful pull does not
+    /// silently suppress the recovery of another device or user for
+    /// the same encrypted room.
+    /// Bounded by number of distinct (device, room) pairs — small
     /// for normal usage; no eviction needed.
     last_pull: RwLock<HashMap<CooldownKey, Instant>>,
 }
 
-/// Cooldown-map key. The caller is identified by an opaque string
-/// (MAS subject in normal MCP requests, MXID in `/setup/recover`).
-/// Either is stable per-user; using the opaque string lets the call
-/// site pick whichever identifier it already has.
+/// Cooldown-map key: a [`caller_key`] and the room.
 type CooldownKey = (String, OwnedRoomId);
+
+/// The caller every call site passes to [`KeyBackupGate::try_acquire`]: one
+/// device of one MAS subject. A pull fills only the store of the device that
+/// ran it, so another device must not wait for it.
+#[must_use]
+pub fn caller_key(mas_subject: &str, client: &matrix_sdk::Client) -> String {
+    let device = client.device_id().map_or("", |d| d.as_str());
+    format!("{mas_subject} {device}")
+}
 
 /// Permit returned by [`KeyBackupGate::try_acquire`]. Holding it
 /// reserves one of the [`MAX_CONCURRENT`] slots; dropping it (after
@@ -125,10 +130,9 @@ impl KeyBackupGate {
     /// * `Err(reason)` — global concurrency cap reached. Surface to
     ///   the caller in explicit tool invocations.
     ///
-    /// `caller` is the caller's stable identifier (MAS subject in
-    /// normal MCP requests, MXID in `/setup/recover`). The cooldown
-    /// is scoped to `(caller, room)` so user A's pull doesn't block
-    /// user B's recovery for a shared encrypted room.
+    /// `caller` is a [`caller_key`]. The cooldown is scoped to
+    /// `(caller, room)` so one device's pull doesn't block the
+    /// recovery of another device or user for the same room.
     pub fn try_acquire(
         &self,
         caller: &str,

@@ -18,7 +18,7 @@ stores:
 
 | Mount | For |
 |---|---|
-| `/mcp` | Any MCP client. All 63 tools below. |
+| `/mcp` | Any MCP client. All 64 tools below. |
 | `/channel` | A running [Claude Code](https://code.claude.com) session that should react to Matrix messages while nobody is watching. Pushes inbound messages and offers an eight-tool subset. See [`docs/channel.md`](docs/channel.md). |
 
 ## What it can do
@@ -28,18 +28,18 @@ stores:
 | `admin_get_power_levels` | read · reaches others | Return current power-level assignments for a Matrix room. |
 | `admin_set_power_level` | write · destructive · reaches others | Set a user's power level in a Matrix room. |
 | `bootstrap_cross_signing` | write · additive | Create a cross-signing identity for the authenticated account so its device stops showing as unverified. |
-| `download_attachment` | read · reaches others | Download an attachment from a Matrix room event and return it as base64. |
+| `download_attachment` | read · reaches others | Download an attachment from a Matrix room event and return it as base64, a picture also as an image. |
 | `get_account_data` | read | Read a global account-data event by type. |
-| `get_event_receipts` | read · reaches others | List every public read receipt for a specific event id. |
+| `get_event_receipts` | read · reaches others | List the people whose latest public read receipt is exactly on a specific event. An empty list does not mean unread. |
 | `get_presence` | read · reaches others | Get a user's presence state (online/offline/unavailable) plus optional status message. |
 | `get_room_state` | read · reaches others | Fetch state events of a given type in a room. |
-| `get_space_hierarchy` | read · reaches others | List the rooms inside a Matrix space (room with room_type=m.space). |
+| `get_space_hierarchy` | read · reaches others | List the rooms inside a Matrix space (`is_space` in `list_joined_rooms`). |
 | `get_unread_summary` | read · reaches others | Summarise rooms with unread messages, sorted by latest activity. |
 | `get_user_receipts` | read · reaches others | Fetch each user's most recent public read receipt in a room. |
 | `ignore_user` | write · additive | Ignore a Matrix user. |
 | `invite_user` | write · additive · reaches others | Invite a Matrix user to a room. |
 | `invites_accept` | write · additive · reaches others | Accept a pending Matrix room invite (join the room). |
-| `invites_list` | read · reaches others | List pending Matrix room invites (rooms invited to but not yet joined or rejected). |
+| `invites_list` | read · reaches others | List pending Matrix room invites (rooms invited to but not yet joined or rejected), with who sent them and why. |
 | `invites_reject` | write · additive · reaches others | Reject a pending Matrix room invite (leave without joining). |
 | `join_room` | write · additive · reaches others | Join a Matrix room by id or alias. |
 | `leave_room` | write · destructive · reaches others | Leave a Matrix room. |
@@ -56,7 +56,7 @@ stores:
 | `read_recent_messages` | read · reaches others | Read recent events (newest first) from a Matrix room. |
 | `read_room_verification_state` | read | Read current joined-user IDs and encryption algorithm for one small room directly from the homeserver. |
 | `read_thread` | read · reaches others | Read events in a Matrix thread rooted at a given event id (newest first). |
-| `redact_message` | write · destructive · reaches others | Redact (delete) a Matrix event. |
+| `redact_message` | write · destructive · reaches others | Redact (delete) a Matrix event, with the edits of a message. |
 | `request_room_keys` | write · additive | Re-request missing megolm session keys for a Matrix room from server-side key backup. |
 | `room_ban` | write · destructive · reaches others | Ban a user from a Matrix room. |
 | `room_create` | write · additive · reaches others | Create a new Matrix room. |
@@ -69,7 +69,7 @@ stores:
 | `room_unpin_message` | write · additive · reaches others | Unpin a message in a Matrix room (remove from m.room.pinned_events). |
 | `search_messages` | read · reaches others | Search Matrix room history by full-text query. |
 | `send_audio` | write · additive · reaches others | Send an audio clip from an HTTPS URL into a Matrix room (m.audio). |
-| `send_broadcast` | write · additive · reaches others | Broadcast a text body to every joined Matrix room. |
+| `send_broadcast` | write · additive · reaches others | Broadcast a text body to every joined Matrix room, except spaces and rooms above `max_room_members`. |
 | `send_bulk` | write · additive · reaches others | Send the same text body to multiple Matrix rooms (max 20 per call). |
 | `send_file` | write · additive · reaches others | Send a generic file from an HTTPS URL into a Matrix room (m.file). |
 | `send_image_from_url` | write · additive · reaches others | Fetch an image from an HTTPS URL and post it to a Matrix room as m.image. |
@@ -86,6 +86,7 @@ stores:
 | `unignore_user` | write · additive | Unignore a previously-ignored Matrix user. |
 | `upload_media_from_url` | write · additive · reaches others | Fetch media from an HTTPS URL and upload to the homeserver, returning the mxc:// URI without sending. |
 | `users_get_profile` | read · reaches others | Fetch another user's public Matrix profile (display name + avatar URL). |
+| `users_search` | read · reaches others | Find people by part of their display name or Matrix user id. |
 | `verify_status` | read | Report the cross-signing / verification status of this matrix-mcp device. |
 | `whoami` | read | Return the authenticated Matrix user id and device id. |
 

@@ -91,7 +91,8 @@ NetworkPolicy in front if you need one.
 - Introspection cached 60 s or token TTL, whichever is shorter.
 - Cache invalidates on a 401 from Synapse.
 - MAS `sub` (stable ULID) is carried in the authenticated identity and used
-  for per-identity controls such as rate limiting and key-backup cooldowns.
+  for per-identity controls such as rate limiting. Key-backup cooldowns are per
+  subject and device, because a pull fills only that device's store.
   Stores are keyed by MXID and device, and record the subject that owns them.
 
 ### /setup hardening
