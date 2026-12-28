@@ -2776,21 +2776,24 @@ impl From<NoMessage> for ErrorData {
 }
 
 /// A message from Markdown that mentions the people it names. Without a list of
-/// mentions, clients still look for `@room` and for names in the text.
+/// mentions, clients still look for `@room` and for names in the text, so a
+/// text that names someone only in code gets an empty one.
 fn markdown_message(body: &str) -> RoomMessageEventContent {
     let message = RoomMessageEventContent::text_markdown(body);
-    let body = &outside_code(body);
-    let mut mentions = Mentions::with_user_ids(named_people(body));
-    mentions.room = body
+    let seen = outside_code(body);
+    let mut mentions = Mentions::with_user_ids(named_people(&seen));
+    mentions.room = seen
         .split_whitespace()
         .any(|word| word.trim_matches(|c| ".,:;!?*_()\"'".contains(c)) == "@room");
-    if mentions.user_ids.is_empty() && !mentions.room {
+    let hidden =
+        || body.contains("@room") || !named_people(&body.replace(['`', '\\'], " ")).is_empty();
+    if mentions.user_ids.is_empty() && !mentions.room && !hidden() {
         return message;
     }
     message.add_mentions(mentions)
 }
 
-/// The text a reader sees of a Markdown message, and its link addresses, with a
+/// The text a reader sees of a Markdown message, and its links to people, with a
 /// backtick for each piece of code. Read as `text_markdown` does.
 fn outside_code(body: &str) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -2801,16 +2804,18 @@ fn outside_code(body: &str) -> String {
         if marks[0] == b'_' { &"__"[..len] } else { " " }
     };
     let mut out = String::new();
-    let mut in_code = false;
+    // Inside a code block or the text that stands in for an image.
+    let mut unseen = 0_u32;
     for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
         match event {
-            Event::Start(Tag::CodeBlock(_)) => in_code = true,
-            Event::End(TagEnd::CodeBlock) => {
-                in_code = false;
+            Event::Start(Tag::CodeBlock(_) | Tag::Image { .. }) => unseen += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Image) => {
+                unseen -= 1;
                 out.push('\n');
             }
-            Event::Code(_) => out.push('`'),
-            Event::Text(text) if !in_code => {
+            _ if unseen > 0 => {}
+            Event::Code(_) => out.push_str(" ` "),
+            Event::Text(text) => {
                 // `\@room` is written so to call nobody.
                 if text.starts_with('@') && body[..range.start].ends_with('\\') {
                     out.push('\\');
@@ -2824,8 +2829,10 @@ fn outside_code(body: &str) -> String {
             Event::End(TagEnd::Strong) => out.push_str(underscores(range.end - 2, 2)),
             Event::Start(Tag::Link { dest_url, .. }) => {
                 out.push(' ');
-                out.push_str(&dest_url.replace(['<', '>'], " "));
-                out.push(' ');
+                if dest_url.starts_with(PERSON_LINK) {
+                    out.push_str(&dest_url.replace(['<', '>'], " "));
+                    out.push(' ');
+                }
             }
             Event::Start(_) | Event::End(_) | Event::SoftBreak | Event::HardBreak => {
                 out.push('\n');
@@ -2836,29 +2843,43 @@ fn outside_code(body: &str) -> String {
     outside_html(&out)
 }
 
-/// The text without tags, comments and what is code in HTML.
+const PERSON_LINK: &str = "https://matrix.to/#/";
+
+/// The text without tags, comments and what is code in HTML. Of a link to a
+/// person the address stays.
 fn outside_html(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let past = |from: usize, end: &str| lower[from..].find(end).map(|at| from + at + end.len());
     let mut out = String::new();
     let mut at = 0;
     while let Some(start) = lower[at..].find('<').map(|found| at + found) {
         out.push_str(&text[at..start]);
         out.push(' ');
         let tag = &lower[start + 1..];
+        if !tag.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) {
+            at = start + 1;
+            continue;
+        }
         let name = tag
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
             .next()
             .unwrap_or_default();
         let end = if tag.starts_with("!--") {
-            "-->".to_owned()
+            let ends = [past(start, "-->"), past(start, "--!>")];
+            ends.into_iter().flatten().min()
         } else if ["code", "pre", "script", "style"].contains(&name) {
-            format!("</{name}>")
+            past(start, &format!("</{name}")).and_then(|from| past(from, ">"))
         } else {
-            ">".to_owned()
+            past(start, ">")
         };
-        at = lower[start..]
-            .find(&end)
-            .map_or(text.len(), |found| start + found + end.len());
+        let end = end.unwrap_or(text.len());
+        if name == "a"
+            && let Some(link) = lower[start..end].find(PERSON_LINK)
+        {
+            out.push_str(text[start + link..end].trim_end_matches('>'));
+            out.push(' ');
+        }
+        at = end;
     }
     out + &text[at..]
 }
@@ -12006,8 +12027,10 @@ mod tests {
         ] {
             assert_eq!(super::named_people(text), people, "{text}");
             let mentions = super::markdown_message(text).mentions;
-            assert_eq!(mentions.is_none(), people.is_empty(), "{text}");
+            assert_eq!(mentions.unwrap().user_ids.len(), people.len(), "{text}");
         }
+        // Clients look for the name themselves.
+        assert!(super::markdown_message("Hi Bob").mentions.is_none());
         let mentions = super::markdown_message("**@room**, @bob:example.org has news")
             .mentions
             .unwrap();
@@ -12027,8 +12050,12 @@ mod tests {
             "<pre>\n@room\n</pre>",
             "a <CODE>@bob:example.org</CODE>",
             "hi\n\n[bob]: https://matrix.to/#/@bob:example.org",
+            "[x](@room)",
+            "![@room](x.png)",
         ] {
-            assert!(super::markdown_message(code).mentions.is_none(), "{code}");
+            // An empty list, or clients would look for the names in the text.
+            let mentions = super::markdown_message(code).mentions.unwrap();
+            assert!(!mentions.room && mentions.user_ids.is_empty(), "{code}");
         }
         for text in [
             "a ` @room",
@@ -12048,8 +12075,11 @@ mod tests {
             "Hi @room\\\nthere",
             "&#64;room",
             "<code>x</code>@room",
+            "`x`@room",
+            "<!-- a --!> @room",
         ] {
-            assert!(super::markdown_message(text).mentions.is_some(), "{text}");
+            let mentions = super::markdown_message(text).mentions.unwrap();
+            assert!(mentions.room || mentions.user_ids.len() == 1, "{text}");
         }
         for (text, id) in [
             // Not emphasis, but the name of a bridged person.
@@ -12060,6 +12090,17 @@ mod tests {
             ("~~@bob:example.org~~", "@bob:example.org"),
             ("@bob\\_smith:example.org hi", "@bob_smith:example.org"),
             ("@bob:example\\.org", "@bob:example.org"),
+            (
+                "<a href=\"https://matrix.to/#/@bob:example.org\">Bob</a> look",
+                "@bob:example.org",
+            ),
+            ("<p>load < 5\n\n@bob:example.org look", "@bob:example.org"),
+            ("<div>a < b, @bob:example.org</div>", "@bob:example.org"),
+            ("<code>@room</code > @bob:example.org", "@bob:example.org"),
+            (
+                "@bob:example.org <a https://matrix.to/#/ü",
+                "@bob:example.org",
+            ),
             ("ü <b>é</b> <@bob:example.org>", "@bob:example.org"),
         ] {
             let mentions = super::markdown_message(text).mentions.unwrap();
