@@ -64,7 +64,7 @@ Read one event by `room_id` and `event_id`, such as a pinned message or the one
 in `in_reply_to`.
 
 **Category:** read  
-**Returns:** one event, as in `read_recent_messages`
+**Returns:** one event, as in `read_recent_messages`, with its whole text
 
 ---
 
@@ -73,7 +73,8 @@ in `in_reply_to`.
 Read events from a Matrix room. By default this returns the latest page
 newest-first (`direction: "backward"`). The SDK decrypts E2EE rooms if this
 device is cross-signed. Events that cannot be decrypted return
-`status: "unable_to_decrypt"` with a null event body.
+`status: "unable_to_decrypt"` with a null event body. A text over 4,000
+characters is cut and says how much is missing; `read_message` has all of it.
 
 Pagination uses Matrix batch tokens. To walk back through encrypted history,
 call once without `from`, then pass the returned `end_token` as `from` on the
@@ -490,7 +491,8 @@ denylist. Fetch timeout 15 s. The body is stream-capped at
 Search Matrix room history using the homeserver's full-text search index
 (`POST /_matrix/client/v3/search`). Results ordered by relevance.
 Encrypted messages are not searchable, so an empty result does not mean the
-message is absent; page `read_recent_messages` instead.
+message is absent; page `read_recent_messages` instead. Long texts are cut as
+there.
 
 **Category:** read  
 **Params:**

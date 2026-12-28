@@ -3517,7 +3517,7 @@ impl MatrixMcpService {
             );
             let count = events.len();
             let res = structured_result(&ReadRecentMessagesResult {
-                events,
+                events: listed(events),
                 start_token,
                 end_token,
                 direction: params.direction,
@@ -3626,7 +3626,7 @@ impl MatrixMcpService {
             );
             let count = events.len();
             let res = structured_result(&ReadThreadResult {
-                events,
+                events: listed(events),
                 end_token: relations.next_batch_token,
             });
             Ok::<_, ErrorData>((res, count))
@@ -7122,14 +7122,17 @@ impl MatrixMcpService {
                         .get("origin_server_ts")
                         .and_then(serde_json::Value::as_u64);
 
-                    let body = raw_val
+                    let mut body = raw_val
                         .get("content")
                         .and_then(|c| c.get("body"))
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned);
 
-                    let (untrusted_body, suspicious, edited) =
+                    let (mut untrusted_body, suspicious, edited) =
                         current_body(&raw_val, Some(room_id_str.as_str()));
+                    for text in [&mut body, &mut untrusted_body].into_iter().flatten() {
+                        cut_text(text);
+                    }
 
                     let room_name = matrix_sdk::ruma::RoomId::parse(&room_id_str)
                         .ok()
@@ -9637,6 +9640,47 @@ fn current_body(
     (Some(v.wrapped), suspicious, edited)
 }
 
+/// Characters of one text that a list of messages shows. A message can have
+/// 64 KB, and a hundred of those made an answer of 25 MB.
+const LISTED_TEXT_CHARS: usize = 4000;
+
+/// Cuts a long text of a listed message and says so. The end of the
+/// `<matrix:message>` wrap stays.
+fn cut_text(text: &mut String) {
+    use std::fmt::Write as _;
+    const END: &str = "\n</matrix:message>";
+    let Some((at, _)) = text.char_indices().nth(LISTED_TEXT_CHARS) else {
+        return;
+    };
+    let end = if text.ends_with(END) { END } else { "" };
+    let more = text[at..].chars().count().saturating_sub(end.len());
+    if more == 0 {
+        return;
+    }
+    text.truncate(at);
+    let _ = write!(
+        text,
+        "… [{more} more characters; read_message has them]{end}"
+    );
+}
+
+/// The messages of a list with their long texts cut, `event` included.
+fn listed(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
+    fn cut_all(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => cut_text(text),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(cut_all),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(cut_all),
+            _ => {}
+        }
+    }
+    for event in &mut events {
+        event.event.iter_mut().for_each(cut_all);
+        event.untrusted_body.iter_mut().for_each(cut_text);
+    }
+    events
+}
+
 /// Convert a batch of [`matrix_sdk::deserialized_responses::TimelineEvent`]s
 /// into [`ReadEvent`]s with threading metadata.
 ///
@@ -11801,6 +11845,34 @@ mod tests {
         );
         // Value well below the cap is unchanged.
         assert_eq!(10_u32.clamp(1, MAX_THREAD_LIMIT), 10);
+    }
+
+    #[test]
+    fn a_list_cuts_long_texts_and_keeps_the_wrap() {
+        let long = "ü".repeat(LISTED_TEXT_CHARS + 500);
+        let body = crate::content_sandbox::evaluate(None, None, None, &long).wrapped;
+        let mut event = reaction_event(
+            "$a",
+            "@bob:example.org",
+            1,
+            &serde_json::json!({ "body": long }),
+        );
+        event.untrusted_body = Some(body);
+        let event = listed(vec![event]).remove(0);
+        let raw = event.event.unwrap()["content"]["body"].to_string();
+        assert!(
+            raw.contains("… [500 more characters; read_message has them]"),
+            "{raw}"
+        );
+        let body = event.untrusted_body.unwrap();
+        assert!(body.starts_with("<matrix:message "));
+        assert!(
+            body.ends_with("read_message has them]\n</matrix:message>"),
+            "{body}"
+        );
+        let mut short = "ü".repeat(LISTED_TEXT_CHARS);
+        cut_text(&mut short);
+        assert_eq!(short.chars().count(), LISTED_TEXT_CHARS);
     }
 
     /// A `ReadEvent` carrying the given content, for the reaction tests.
