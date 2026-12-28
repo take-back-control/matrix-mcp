@@ -213,6 +213,11 @@ pub fn is_suspicious(body: &str) -> bool {
         return true;
     }
 
+    // They turn the text around: `invoice\u{202e}fdp.exe` looks like a PDF.
+    if body.contains(['\u{202d}', '\u{202e}']) {
+        return true;
+    }
+
     // An explicit attempt to forge or close the wrap delimiter is a
     // strong signal — only an attacker would type this. Match the
     // opening prefix (without trailing `>`) so whitespace / self-close
@@ -228,6 +233,13 @@ pub fn is_suspicious(body: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_reads_backwards_is_flagged() {
+        assert!(is_suspicious("invoice\u{202e}fdp.exe"));
+        // Marks that names in Arabic or Hebrew need.
+        assert!(!is_suspicious("\u{2067}חשבונית\u{2069} \u{200f}2027.pdf"));
+    }
 
     #[test]
     fn wrap_includes_envelope_attributes() {
