@@ -14,7 +14,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
-- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between.
+- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
 - `message_forward` says when the message has a file, which it does not send along.
 - `redact_message` says when the homeserver knows no message with this id. Before, it looked like a deletion.
 - An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
