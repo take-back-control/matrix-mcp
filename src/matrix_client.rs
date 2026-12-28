@@ -259,7 +259,8 @@ const DRAIN_POLL: Duration = Duration::from_millis(50);
 const FIRST_SYNC_CEILING: Duration = Duration::from_secs(30);
 /// How long a call waits for the messages that came while no client was running.
 /// Longer only if the homeserver is not available, and then older ones help.
-const CATCH_UP_CEILING: Duration = Duration::from_secs(20);
+/// Shorter than [`DRAIN_CEILING`], for a new token in the meantime.
+const CATCH_UP_CEILING: Duration = Duration::from_secs(12);
 const FIRST_SYNC_POLL: Duration = Duration::from_millis(100);
 
 /// How many clients one MAS subject may have at once. A client is a set of
@@ -475,8 +476,8 @@ impl MatrixClientCache {
     /// using the supplied OAuth access token as the Matrix session token.
     ///
     /// The first call for a key is slow: it resolves and opens the store,
-    /// restores the session, spawns the background sync task and, on a new
-    /// store, waits for the first sync. Later calls return immediately.
+    /// restores the session, spawns the background sync task and
+    /// waits for its first sync. Later calls return immediately.
     ///
     /// A token for another device of the same MXID never reaches this key's
     /// client: it has a different [`ClientKey`] and its own client and store.

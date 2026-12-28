@@ -2189,7 +2189,7 @@ pub struct RecentActivityRoom {
     /// from `/sync`). Surfaced for ergonomics so the caller can mix
     /// activity sort with unread filter without a second tool call.
     pub unread_notifications: u64,
-    /// Server-side highlight count (`@mentions`).
+    /// Unread messages that mention the caller.
     pub unread_mentions: u64,
 }
 
@@ -2775,10 +2775,15 @@ impl From<NoMessage> for ErrorData {
     }
 }
 
-/// A message from Markdown. Clients notify only the people it lists as mentioned.
+/// A message from Markdown that mentions the people it names. Without a list of
+/// mentions, clients still look for `@room` and for names in the text.
 fn markdown_message(body: &str) -> RoomMessageEventContent {
-    RoomMessageEventContent::text_markdown(body)
-        .add_mentions(Mentions::with_user_ids(named_people(body)))
+    let message = RoomMessageEventContent::text_markdown(body);
+    let people = named_people(body);
+    if people.is_empty() {
+        return message;
+    }
+    message.add_mentions(Mentions::with_user_ids(people))
 }
 
 /// The people whose full id the text names, also in a matrix.to link.
@@ -11890,6 +11895,8 @@ mod tests {
             ("@bob or `@bob:example.org` or a@bob:example.org", vec![]),
         ] {
             assert_eq!(super::named_people(text), people, "{text}");
+            let mentions = super::markdown_message(text).mentions;
+            assert_eq!(mentions.is_none(), people.is_empty(), "{text}");
         }
     }
 
