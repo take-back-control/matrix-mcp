@@ -1012,7 +1012,8 @@ struct KeysQueryProbe {
 /// error if the body is not a well-formed response the answer can be read
 /// from. Any error refuses the mint.
 fn keys_query_lists_device(body: &[u8], mxid: &str, device: &str) -> Result<bool> {
-    let parsed: KeysQueryProbe = serde_json::from_slice(body).context(upstream::NOT_MATRIX)?;
+    let parsed: KeysQueryProbe =
+        serde_json::from_slice(body).map_err(|_| anyhow!(upstream::NOT_MATRIX))?;
     // A server that could not be asked cannot have answered "no keys".
     if !parsed.failures.is_empty() {
         return Err(anyhow!(
@@ -1035,6 +1036,10 @@ const BACKOFF_INIT: Duration = Duration::from_secs(1);
 
 /// Maximum backoff duration — we never wait longer than this between retries.
 const BACKOFF_CAP: Duration = Duration::from_mins(1);
+
+/// A sync that ran this long before it failed had worked. Failing alone takes
+/// up to three tries.
+const SYNC_WORKED: Duration = Duration::from_mins(3);
 
 /// Compute the next exponential-backoff duration.
 ///
@@ -1112,7 +1117,7 @@ async fn shrink_event_caches(client: &Client) -> usize {
 /// Runs `client.sync(SyncSettings::default())` in a loop. On success (rare;
 /// sync normally runs forever) the watchdog exits cleanly. On error it logs a
 /// warning and retries after an exponentially increasing delay, capped at
-/// `BACKOFF_CAP`. The backoff resets after each successful sync call.
+/// `BACKOFF_CAP`. The backoff resets once a sync ran for `SYNC_WORKED`.
 ///
 /// The client is held via a `Weak<Client>`. Once the owning `Arc` inside the
 /// `MatrixClientCache` is dropped the watchdog detects the failed upgrade and
@@ -1132,6 +1137,7 @@ async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String) {
         };
 
         let settings = matrix_sdk::config::SyncSettings::default();
+        let since = std::time::Instant::now();
         match client.sync(settings).await {
             Ok(()) => {
                 // `sync` returning Ok means the server closed the stream
@@ -1140,6 +1146,10 @@ async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String) {
                 return;
             }
             Err(e) => {
+                // It worked in between, so this is a new disturbance.
+                if since.elapsed() > SYNC_WORKED {
+                    (backoff, attempt) = (BACKOFF_INIT, 0);
+                }
                 attempt = attempt.saturating_add(1);
                 // Permanent auth failures don't recover with backoff —
                 // the bearer token is gone (claude.ai reconnect, MAS

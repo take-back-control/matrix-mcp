@@ -246,7 +246,7 @@ membership fails closed. Upstream error bodies and credentials are not returned.
 ## room_members
 
 List joined members of a Matrix room with display name, avatar, and
-normalized power level.
+power level.
 
 **Category:** read  
 **Params:**

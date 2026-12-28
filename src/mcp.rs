@@ -22,6 +22,7 @@ use futures::StreamExt as _;
 use matrix_sdk::Room;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::{IncludeRelations, ListThreadsOptions, MessagesOptions, RelationsOptions};
+use matrix_sdk::ruma::EventId;
 use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk::ruma::OwnedMxcUri;
 use matrix_sdk::ruma::OwnedRoomId;
@@ -30,6 +31,8 @@ use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::client::search::search_events;
 use matrix_sdk::ruma::api::client::threads::get_threads::v1::IncludeThreads;
+use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
@@ -37,6 +40,7 @@ use matrix_sdk::ruma::events::room::message::{
     AddMentions, ForwardThread, ImageMessageEventContent, MessageType, OriginalRoomMessageEvent,
     Relation, ReplyWithinThread, RoomMessageEventContent,
 };
+use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
 use std::collections::HashMap;
 
@@ -65,7 +69,7 @@ use crate::matrix_client::MatrixClientCache;
 use crate::missing::{short_errors, wrong_arguments};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
-use crate::upstream::{self, Body as _, READ_TIME};
+use crate::upstream::{self, BULK_TIME, Body as _, CHANGE_TIME, DOWNLOAD_TIME, READ_TIME};
 use crate::url_safety;
 use crate::views;
 
@@ -1635,6 +1639,140 @@ pub struct RoomCreateResult {
     pub with_others: Vec<String>,
 }
 
+/// Taken while a list on the homeserver is read, changed and written back, so
+/// that calls at the same time do not undo each other.
+fn change_lock(list: &str) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<Locks>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    let mut locks = LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if locks.len() > 1000 {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    locks.entry(list.to_owned()).or_default().clone()
+}
+
+/// The ignored users as the homeserver has them. The local copy lags behind
+/// until the next sync.
+async fn ignored_users(
+    client: &matrix_sdk::Client,
+) -> Result<IgnoredUserListEventContent, ErrorData> {
+    let stored = client
+        .account()
+        .fetch_account_data_static::<IgnoredUserListEventContent>()
+        .await
+        .map_err(|e| upstream::failed("read the ignored users", e))?;
+    stored.map_or_else(
+        || Ok(IgnoredUserListEventContent::default()),
+        |raw| {
+            raw.deserialize().map_err(|e| {
+                ErrorData::internal_error(format!("cannot read the ignored users: {e}"), None)
+            })
+        },
+    )
+}
+
+async fn change_ignored_users(
+    client: &matrix_sdk::Client,
+    user_id: &UserId,
+    ignore: bool,
+) -> Result<(), ErrorData> {
+    let own = client
+        .user_id()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    if ignore && own == user_id.as_str() {
+        return Err(ErrorData::invalid_params(
+            "you cannot ignore yourself",
+            None,
+        ));
+    }
+    let lock = change_lock(&own);
+    let _held = lock.lock().await;
+    let mut list = ignored_users(client).await?;
+    let changed = if ignore {
+        let entry = matrix_sdk::ruma::events::ignored_user_list::IgnoredUser::new();
+        list.ignored_users
+            .insert(user_id.to_owned(), entry)
+            .is_none()
+    } else {
+        list.ignored_users.remove(user_id).is_some()
+    };
+    if changed {
+        client
+            .account()
+            .set_account_data(list)
+            .await
+            .map_err(|e| upstream::failed("change the ignored users", e))?;
+    }
+    Ok(())
+}
+
+/// The room's `m.room.power_levels` as the homeserver has it.
+async fn power_levels(room: &Room) -> Result<serde_json::Value, ErrorData> {
+    use matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::Request;
+    let request = Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomPowerLevels,
+        String::new(),
+    );
+    let stored = room
+        .client()
+        .send(request)
+        .await
+        .map_err(|e| upstream::failed("power_levels", e))?;
+    stored
+        .into_content()
+        .deserialize_as_unchecked()
+        .map_err(|e| ErrorData::internal_error(format!("cannot read the levels: {e}"), None))
+}
+
+/// Sets one level in the room's `m.room.power_levels`, as the homeserver has it.
+/// The rest stays as it is, unknown fields too.
+async fn change_power_level(room: &Room, user_id: &UserId, level: i64) -> Result<(), ErrorData> {
+    let rules = room
+        .power_levels()
+        .await
+        .map_err(|e| upstream::failed("power_levels", e))?
+        .rules;
+    if rules
+        .privileged_creators
+        .iter()
+        .flatten()
+        .any(|creator| creator == user_id)
+    {
+        return Err(ErrorData::invalid_params(
+            format!("{user_id} is a creator of this room and always has every right in it"),
+            None,
+        ));
+    }
+    let lock = change_lock(room.room_id().as_str());
+    let _held = lock.lock().await;
+    let mut content = power_levels(room).await?;
+    set_level(&mut content, user_id.as_str(), level);
+    room.send_state_event_raw("m.room.power_levels", "", content)
+        .await
+        .map_err(|e| upstream::failed("change the levels", e))?;
+    Ok(())
+}
+
+/// The default level needs no entry.
+fn set_level(content: &mut serde_json::Value, user_id: &str, level: i64) {
+    let default = content["users_default"].as_i64().unwrap_or(0);
+    if !content["users"].is_object() {
+        content["users"] = serde_json::json!({});
+    }
+    if level == default {
+        if let Some(users) = content["users"].as_object_mut() {
+            users.remove(user_id);
+        }
+    } else {
+        content["users"][user_id] = level.into();
+    }
+}
+
 type RecentDm = Arc<tokio::sync::Mutex<Option<OwnedRoomId>>>;
 
 /// The direct chat that `room_create_dm` last created between these two.
@@ -1902,11 +2040,12 @@ pub struct RoomMemberInfo {
     pub display_name: Option<String>,
     /// Avatar as an `mxc://server/mediaid` URI, or `null` if unset.
     pub avatar_url: Option<String>,
-    /// Power level normalized to 0–100 against the highest power level
-    /// in the room (so the room creator typically reads as 100,
-    /// regardless of whether they raised the cap above 100). Negative
-    /// values are passed through verbatim.
-    pub power_level: i64,
+    /// The power level, as `admin_get_power_levels` gives it; usually 0, 50 or
+    /// 100. `null` for a creator of a newer room (version 12 and later), who
+    /// stands above every level.
+    pub power_level: Option<i64>,
+    /// Whether this member is such a creator.
+    pub is_room_creator: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2627,6 +2766,24 @@ impl From<NoMessage> for ErrorData {
 /// corrects, as `message_edit` returns and the timeline lists the id of the
 /// correction. A correction by someone else counts for nothing, so it is not
 /// followed.
+fn no_readable_message(
+    event: &matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
+    event_id: &EventId,
+) -> ErrorData {
+    let kind = event.get_field::<String>("type").ok().flatten();
+    ErrorData::invalid_params(
+        match kind.as_deref() {
+            Some("m.room.encrypted") => format!(
+                "{event_id} cannot be decrypted here, so its text is not known; request_room_keys \
+                 can fetch the key from another device of yours"
+            ),
+            Some("m.room.message") => format!("{event_id} was deleted or holds no message"),
+            _ => format!("{event_id} is not a message"),
+        },
+        None,
+    )
+}
+
 async fn corrected_message(
     room: &Room,
     mut event_id: OwnedEventId,
@@ -3496,13 +3653,10 @@ impl MatrixMcpService {
                     )
                 })?;
                 let (reply_event_id, target_tle) = corrected_message(&room, reply_event_id).await?;
-                let original: OriginalRoomMessageEvent =
-                    target_tle.raw().deserialize_as_unchecked().map_err(|e| {
-                        ErrorData::invalid_params(
-                            format!("reply target {reply_event_id} is not an m.room.message: {e}"),
-                            None,
-                        )
-                    })?;
+                let original: OriginalRoomMessageEvent = target_tle
+                    .raw()
+                    .deserialize_as_unchecked()
+                    .map_err(|_| no_readable_message(target_tle.raw(), &reply_event_id))?;
                 // make_reply_to with ForwardThread::Yes auto-promotes the
                 // reply into the same thread when the target is threaded;
                 // for non-threaded targets it stays a top-level rich reply.
@@ -3528,7 +3682,7 @@ impl MatrixMcpService {
                 event_id: response.response.event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -3593,13 +3747,10 @@ impl MatrixMcpService {
                     .event(&event_id, None)
                     .await
                     .map_err(|e| upstream::failed("fetch edit target", e))?;
-                let original: OriginalRoomMessageEvent =
-                    target_tle.raw().deserialize_as_unchecked().map_err(|e| {
-                        ErrorData::invalid_params(
-                            format!("edit target {event_id} is not an m.room.message: {e}"),
-                            None,
-                        )
-                    })?;
+                let original: OriginalRoomMessageEvent = target_tle
+                    .raw()
+                    .deserialize_as_unchecked()
+                    .map_err(|_| no_readable_message(target_tle.raw(), &event_id))?;
                 // Matrix homeservers authorize an m.replace as an ordinary
                 // m.room.message send; the spec-required check that
                 // `m.relates_to.event_id`'s sender matches the editor is a
@@ -3636,7 +3787,7 @@ impl MatrixMcpService {
                 event_id: response.response.event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -3702,12 +3853,7 @@ impl MatrixMcpService {
             let source_content: RoomMessageEventContent = source
                 .get("content")
                 .and_then(|c| serde_json::from_value(c.clone()).ok())
-                .ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        format!("forward source {event_id} is not an m.room.message"),
-                        None,
-                    )
-                })?;
+                .ok_or_else(|| no_readable_message(source_tle.raw(), &event_id))?;
             // We only carry the plaintext body. Media forwards would
             // require download + re-upload (and a fresh megolm session
             // for the target room), which is more product surface than
@@ -3740,7 +3886,7 @@ impl MatrixMcpService {
                 event_id: response.response.event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -4204,7 +4350,7 @@ impl MatrixMcpService {
     }
 
     /// List joined members of a Matrix room with display name, avatar,
-    /// and normalized power level. Capped at `limit` (default 200,
+    /// and power level. Capped at `limit` (default 200,
     /// maximum 1000). `total` reports the room's true joined-member
     /// count so callers can detect truncation.
     #[tool(
@@ -4263,21 +4409,11 @@ impl MatrixMcpService {
                     mxid: m.user_id().to_string(),
                     display_name: m.display_name().map(ToOwned::to_owned),
                     avatar_url: m.avatar_url().map(ToString::to_string),
-                    // `normalized_power_level` returns the same
-                    // `UserPowerLevel` enum as `for_user`. Map Int(n)
-                    // to n, Infinite (v12+ creator) to i64::MAX as a
-                    // sentinel — the per-member API doesn't have a
-                    // sibling bool for creator-ness, and this scales
-                    // the data the way clients expect ("very high").
-                    power_level: match m.normalized_power_level() {
-                        matrix_sdk::ruma::events::room::power_levels::UserPowerLevel::Int(n) => {
-                            i64::from(n)
-                        }
-                        matrix_sdk::ruma::events::room::power_levels::UserPowerLevel::Infinite => {
-                            i64::MAX
-                        }
-                        _ => 0,
+                    power_level: match m.power_level() {
+                        UserPowerLevel::Int(n) => Some(i64::from(n)),
+                        _ => None,
                     },
+                    is_room_creator: m.power_level() == UserPowerLevel::Infinite,
                 })
                 .collect();
             let count = members.len();
@@ -5012,7 +5148,8 @@ impl MatrixMcpService {
         description = "Fetch state events of a given type in a room (e.g. m.room.name, \
                        m.room.topic, m.room.member, m.room.power_levels). Pass an \
                        optional state_key to narrow to a single event. Returns raw \
-                       state-event JSON.",
+                       state-event JSON as of the last sync, so a change made a moment ago \
+                       can still be missing.",
         annotations(
             title = "Get room state",
             read_only_hint = true,
@@ -5141,7 +5278,7 @@ impl MatrixMcpService {
                 event_id: response.event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(
@@ -5200,7 +5337,7 @@ impl MatrixMcpService {
                 event_id: response.event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(
@@ -5254,16 +5391,12 @@ impl MatrixMcpService {
             let client = self.client_for(&ctx).await?;
             let user_id = UserId::parse(&params.user_id)
                 .map_err(|e| invalid_user_id("user_id", &params.user_id, &e))?;
-            client
-                .account()
-                .ignore_user(&user_id)
-                .await
-                .map_err(|e| upstream::failed("ignore_user", e))?;
+            change_ignored_users(&client, &user_id, true).await?;
             structured_result(&IgnoreUserResult {
                 user_id: user_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(&result, &self.clients, &ctx, "ignore_user", None).await;
@@ -5307,16 +5440,12 @@ impl MatrixMcpService {
             let client = self.client_for(&ctx).await?;
             let user_id = UserId::parse(&params.user_id)
                 .map_err(|e| invalid_user_id("user_id", &params.user_id, &e))?;
-            client
-                .account()
-                .unignore_user(&user_id)
-                .await
-                .map_err(|e| upstream::failed("unignore_user", e))?;
+            change_ignored_users(&client, &user_id, false).await?;
             structured_result(&IgnoreUserResult {
                 user_id: user_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(&result, &self.clients, &ctx, "unignore_user", None).await;
@@ -5351,27 +5480,14 @@ impl MatrixMcpService {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
-        use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
         let started = Instant::now();
         let mxid_for_audit = identity_from_ctx(&ctx).map_or_else(String::new, |i| i.mxid);
         let span = make_tool_span("list_ignored_users", None);
         let (mut result, count) = async {
             self.rate_limit_check(&ctx, Category::Read)?;
             let client = self.client_for(&ctx).await?;
-            let user_ids: Vec<String> = client
-                .account()
-                .account_data::<IgnoredUserListEventContent>()
-                .await
-                .map_err(|e| upstream::failed("account_data", e))?
-                .and_then(|raw| raw.deserialize().ok())
-                .map(|content| {
-                    content
-                        .ignored_users
-                        .keys()
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let users = ignored_users(&client).await?.ignored_users;
+            let user_ids: Vec<String> = users.keys().map(ToString::to_string).collect();
             let count = user_ids.len();
             let res = structured_result(&ListIgnoredUsersResult { user_ids });
             Ok::<_, ErrorData>((res, count))
@@ -5444,7 +5560,7 @@ impl MatrixMcpService {
                 event_id: event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -5519,7 +5635,7 @@ impl MatrixMcpService {
                 event_id: response.response.event_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -5620,7 +5736,7 @@ impl MatrixMcpService {
                 edits_unknown: !all_listed,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -5734,20 +5850,21 @@ impl MatrixMcpService {
             self.rate_limit_check(&ctx, Category::Read)?;
             let client = self.client_for(&ctx).await?;
             let (_, room) = resolve_room(&client, &params.room_id, "room_id")?;
-            let pl = room
+            let rules = room
                 .power_levels()
                 .await
-                .map_err(|e| upstream::failed("power_levels", e))?;
-            let users: HashMap<String, i64> = pl
-                .users
-                .iter()
-                .map(|(uid, lvl)| (uid.to_string(), i64::from(*lvl)))
-                .collect();
-            let creators = pl.rules.privileged_creators.iter().flatten();
+                .map_err(|e| upstream::failed("power_levels", e))?
+                .rules;
+            // Not from the last sync, which can lag behind a change.
+            let levels = power_levels(&room).await?;
+            let users = levels["users"].as_object().into_iter().flatten();
+            let creators = rules.privileged_creators.iter().flatten();
             structured_result(&AdminGetPowerLevelsResult {
                 creators: creators.map(ToString::to_string).collect(),
-                users_default: i64::from(pl.users_default),
-                users,
+                users_default: levels["users_default"].as_i64().unwrap_or(0),
+                users: users
+                    .filter_map(|(user, level)| Some((user.clone(), level.as_i64()?)))
+                    .collect(),
             })
         }
         .within(READ_TIME, span.clone())
@@ -5794,17 +5911,15 @@ impl MatrixMcpService {
             let (_, room) = resolve_room(&client, &params.room_id, "room_id")?;
             let user_id = UserId::parse(&params.user_id)
                 .map_err(|e| invalid_user_id("user_id", &params.user_id, &e))?;
-            let level = Int::try_from(params.level)
+            Int::try_from(params.level)
                 .map_err(|e| ErrorData::invalid_params(format!("level out of range: {e}"), None))?;
-            room.update_power_levels(vec![(&user_id, level)])
-                .await
-                .map_err(|e| upstream::failed("update_power_levels", e))?;
+            change_power_level(&room, &user_id, params.level).await?;
             structured_result(&AdminSetPowerLevelResult {
                 user_id: params.user_id,
                 level: params.level,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -6058,7 +6173,7 @@ impl MatrixMcpService {
 
             attachment_answer(&bytes, content_type, filename)
         }
-        .instrument(span.clone())
+        .within(DOWNLOAD_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -6141,7 +6256,7 @@ impl MatrixMcpService {
                 mxc_uri,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -6350,31 +6465,10 @@ impl MatrixMcpService {
             let mut outcomes: Vec<SendBulkOutcome> = Vec::with_capacity(params.room_ids.len());
             let mut seen = HashSet::new();
             for rid_str in params.room_ids.iter().filter(|id| seen.insert(*id)) {
-                // Charge one write-token per actual room send. When the
-                // bucket runs dry mid-loop, remaining rooms are recorded
-                // as rate-limited outcomes and the call returns; no
-                // partial state is hidden from the caller.
-                if self.rate_limit_check(&ctx, Category::Write).is_err() {
-                    outcomes.push(SendBulkOutcome {
-                        room_id: rid_str.clone(),
-                        event_id: None,
-                        error: Some("rate_limited".to_owned()),
-                    });
-                    continue;
-                }
-                let outcome = match self.send_text_to_room(&client, rid_str, &params.body).await {
-                    Ok(event_id) => SendBulkOutcome {
-                        room_id: rid_str.clone(),
-                        event_id: Some(event_id),
-                        error: None,
-                    },
-                    Err(e) => SendBulkOutcome {
-                        room_id: rid_str.clone(),
-                        event_id: None,
-                        error: Some(e),
-                    },
-                };
-                outcomes.push(outcome);
+                outcomes.push(
+                    self.send_to_one_of_many(&ctx, &client, rid_str, &params.body, started)
+                        .await,
+                );
             }
             structured_result(&SendBulkResult { results: outcomes })
         }
@@ -6468,28 +6562,10 @@ impl MatrixMcpService {
                     });
                     continue;
                 }
-                // Charge one write-token per actual room send.
-                if self.rate_limit_check(&ctx, Category::Write).is_err() {
-                    outcomes.push(SendBulkOutcome {
-                        room_id: rid_str,
-                        event_id: None,
-                        error: Some("rate_limited".to_owned()),
-                    });
-                    continue;
-                }
-                let outcome = match self.send_text_to_room(&client, &rid_str, &params.body).await {
-                    Ok(event_id) => SendBulkOutcome {
-                        room_id: rid_str,
-                        event_id: Some(event_id),
-                        error: None,
-                    },
-                    Err(e) => SendBulkOutcome {
-                        room_id: rid_str,
-                        event_id: None,
-                        error: Some(e),
-                    },
-                };
-                outcomes.push(outcome);
+                outcomes.push(
+                    self.send_to_one_of_many(&ctx, &client, &rid_str, &params.body, started)
+                        .await,
+                );
             }
             structured_result(&SendBulkResult { results: outcomes })
         }
@@ -6550,7 +6626,7 @@ impl MatrixMcpService {
                 display_name: params.name.clone(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -6605,7 +6681,7 @@ impl MatrixMcpService {
                 mxc_uri: mxc_uri.map(|m| m.to_string()),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -6937,7 +7013,7 @@ impl MatrixMcpService {
                 room_id: room.room_id().to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -6993,7 +7069,7 @@ impl MatrixMcpService {
                 room_id: room_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -7054,7 +7130,7 @@ impl MatrixMcpService {
                 mxid: user_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -7148,7 +7224,7 @@ impl MatrixMcpService {
                 with_others: Vec::new(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -7266,7 +7342,7 @@ impl MatrixMcpService {
                 with_others,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -7383,7 +7459,7 @@ impl MatrixMcpService {
                 room_id: room_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -7461,7 +7537,7 @@ impl MatrixMcpService {
                 room_id: room_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -7653,7 +7729,7 @@ impl MatrixMcpService {
                 event_type: params.event_type,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(&result, &self.clients, &ctx, "set_account_data", None).await;
@@ -7713,7 +7789,7 @@ impl MatrixMcpService {
                 bytes,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(&result, &self.clients, &ctx, "upload_media_from_url", None).await;
@@ -7836,7 +7912,7 @@ impl MatrixMcpService {
                 presence: presence.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_write_notice(&result, &self.clients, &ctx, "set_presence", None).await;
@@ -7971,7 +8047,7 @@ impl MatrixMcpService {
                 room_id: room_id.to_string(),
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -8649,7 +8725,7 @@ impl MatrixMcpService {
                 user_id: params.user_id,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -8674,6 +8750,38 @@ impl MatrixMcpService {
 
     /// Body for `room_pin_message` / `room_unpin_message`. `add`
     /// selects which.
+    /// One room of a bulk send. Charges one write-token per room; a room that
+    /// is not tried says so, so that nothing is hidden from the caller.
+    async fn send_to_one_of_many(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        client: &matrix_sdk::Client,
+        room_id: &str,
+        body: &str,
+        started: Instant,
+    ) -> SendBulkOutcome {
+        let sent = if self.rate_limit_check(ctx, Category::Write).is_err() {
+            Err("rate_limited".to_owned())
+        } else if started.elapsed() > BULK_TIME {
+            Err("not sent: the rooms before took too long; send to this one again".to_owned())
+        } else {
+            tokio::time::timeout(CHANGE_TIME, self.send_text_to_room(client, room_id, body))
+                .await
+                .unwrap_or_else(|_| {
+                    Err("no answer in time; check the room before you send again".to_owned())
+                })
+        };
+        let (event_id, error) = match sent {
+            Ok(event_id) => (Some(event_id), None),
+            Err(error) => (None, Some(error)),
+        };
+        SendBulkOutcome {
+            room_id: room_id.to_owned(),
+            event_id,
+            error,
+        }
+    }
+
     async fn toggle_pin(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -8720,6 +8828,8 @@ impl MatrixMcpService {
                 pinned_corrections(&room, &pins, &event_id).await
             };
             stale.push(given);
+            let lock = change_lock(room.room_id().as_str());
+            let _held = lock.lock().await;
             // Read again, as others can pin during the lookups.
             let before = load().await?;
             let mut current = before.clone();
@@ -8744,7 +8854,7 @@ impl MatrixMcpService {
                 unchecked,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -8894,7 +9004,7 @@ impl MatrixMcpService {
                 mxc_uri,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
@@ -9005,7 +9115,7 @@ impl MatrixMcpService {
                 mxc_uri,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
 
         self.react_to_auth_expiry(&ctx, &mut result).await;
@@ -9129,7 +9239,7 @@ impl MatrixMcpService {
                 mxc_uri,
             })
         }
-        .instrument(span.clone())
+        .within(CHANGE_TIME, span.clone())
         .await;
 
         self.react_to_auth_expiry(&ctx, &mut result).await;
@@ -11696,6 +11806,24 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].event_id.as_deref(), Some("$r1"));
         assert_eq!(out[1].event_id.as_deref(), Some("$r2"));
+    }
+
+    #[test]
+    fn a_level_is_changed_and_the_rest_is_kept() {
+        let mut levels = serde_json::json!({
+            "users_default": 10, "users": {"@a:x": 100, "@b:x": 50}, "org.example": {"k": 1}
+        });
+        super::set_level(&mut levels, "@c:x", 25);
+        super::set_level(&mut levels, "@b:x", 10);
+        assert_eq!(
+            levels,
+            serde_json::json!({
+                "users_default": 10, "users": {"@a:x": 100, "@c:x": 25}, "org.example": {"k": 1}
+            })
+        );
+        let mut none = serde_json::json!({});
+        super::set_level(&mut none, "@c:x", 25);
+        assert_eq!(none, serde_json::json!({"users": {"@c:x": 25}}));
     }
 
     #[test]

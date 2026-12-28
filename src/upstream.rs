@@ -62,14 +62,25 @@ const CHECK_FIRST: &str =
 /// The time a tool that only reads gets; callers do not wait much longer.
 pub const READ_TIME: Duration = Duration::from_secs(50);
 
+/// The time a tool that changes something gets. Three tries of 30 seconds fit
+/// in; a homeserver can also ask to wait for minutes before the next try, and
+/// then the change must not happen long after the caller gave up.
+pub const CHANGE_TIME: Duration = Duration::from_mins(2);
+
+/// A download has a minute of its own, after the event was read.
+pub const DOWNLOAD_TIME: Duration = Duration::from_secs(90);
+
+/// After this time a bulk send begins no further room.
+pub const BULK_TIME: Duration = Duration::from_secs(45);
+
 /// Tries per request. Without a limit the SDK repeats one for up to 15 minutes
 /// while the homeserver answers with 429 or a 5xx.
 pub const TRIES: usize = 3;
 
 /// The body of a tool.
 pub trait Body<T>: Future<Output = Result<T, ErrorData>> + Send + Sized {
-    /// Runs for at most `limit`, so that the caller gets an answer. **Only for
-    /// tools that change nothing**: it would stop others halfway.
+    /// Runs for at most `limit`, so that the caller gets an answer. Stops the
+    /// work, so not for tools that must not end halfway.
     fn within(
         self,
         limit: Duration,
