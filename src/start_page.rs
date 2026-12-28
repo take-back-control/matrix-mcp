@@ -15,11 +15,11 @@ const PURPOSE: &str = "Your Matrix chats for Claude, ChatGPT and other AI client
 const CONNECT: &[(&str, &str)] = &[
     (
         "Claude (web, desktop, mobile)",
-        "Settings, Connectors, Add custom connector, then paste the address.",
+        "Customize, Connectors, Add, Add custom connector, then paste the address.",
     ),
     (
         "ChatGPT",
-        "Settings, Apps &amp; Connectors, Create, then paste the address.",
+        "Plugins, the plus button, Add custom MCP server, then paste the address.",
     ),
     (
         "Claude Code",

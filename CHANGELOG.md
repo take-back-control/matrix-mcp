@@ -14,6 +14,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- The start page and the README name the current menus of Claude and ChatGPT.
 - The id of a correction now stands for the message it corrects, in replies, reactions, pins, forwards and deletions. Before, a deletion could leave the older text standing. Corrections carry the id of their message as `replaces`.
 - `room_create_dm` returns an encrypted direct chat that is there already, with nobody else in it, instead of making another one. Chats with a bot or bridge in them are named in `with_others`.
 - A call that lacks fields inside an object or a list is told all of them at once.

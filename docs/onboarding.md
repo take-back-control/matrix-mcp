@@ -19,7 +19,7 @@ How to connect claude.ai to your Matrix account via matrix-mcp.
 
 ## Step 1 – Add the connector in claude.ai
 
-1. Open claude.ai → Settings → Connectors → Add custom connector.
+1. Open claude.ai → Customize → Connectors → Add → Add custom connector.
 2. Enter the URL: `https://<your-matrix-mcp-host>/mcp`
    (e.g. `https://matrix-mcp.example.com/mcp`).
 3. Click Connect.

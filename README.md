@@ -141,8 +141,8 @@ static page without network access; other clients get the same result as text.
 
 | Client | How |
 |---|---|
-| Claude (web, desktop, mobile) | Settings → Connectors → Add custom connector → `https://<your-host>/mcp` |
-| ChatGPT | Settings → Apps & Connectors → Create → `https://<your-host>/mcp` (OAuth) |
+| Claude (web, desktop, mobile) | Customize → Connectors → Add → Add custom connector → `https://<your-host>/mcp` |
+| ChatGPT | Plugins → + → Add custom MCP server → `https://<your-host>/mcp` (OAuth) |
 | Claude Code | `claude mcp add --transport http matrix https://<your-host>/mcp` |
 | Other | Any client that speaks MCP Streamable HTTP |
 
