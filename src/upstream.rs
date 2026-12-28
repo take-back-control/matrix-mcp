@@ -128,6 +128,23 @@ pub fn failed(what: &str, error: impl Into<matrix_sdk::Error>) -> ErrorData {
     ErrorData::internal_error(reason.unwrap_or_else(|| format!("{what}: {error}")), None)
 }
 
+/// The store of this server is on a disk without space. The texts of `SQLite`
+/// and the system do not say whose disk it is, and some name its path.
+pub fn full_disk(mut error: ErrorData) -> ErrorData {
+    if ["database or disk is full", "No space left on device"]
+        .iter()
+        .any(|text| error.message.contains(text))
+    {
+        tracing::error!(error = %error.message, "the disk of this server is full");
+        error.message = format!(
+            "the disk of this Matrix MCP server is full; its keys and messages are safe. The \
+             person who runs the server has to free space. {CHECK_FIRST}"
+        )
+        .into();
+    }
+    error
+}
+
 fn reason(error: &HttpError) -> Option<String> {
     match error {
         HttpError::Reqwest(error) => {
@@ -165,6 +182,17 @@ fn reason(error: &HttpError) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_named_without_its_path() {
+        let refused = "could not read the Olm account in /data/devices/x: Failed to run \
+                       migrations: database or disk is full; refusing to open it";
+        let error = full_disk(ErrorData::internal_error(refused, None));
+        assert!(error.message.contains("server is full"));
+        assert!(!error.message.contains("/data"));
+        let other = full_disk(ErrorData::internal_error("room.send: refused", None));
+        assert_eq!(other.message, "room.send: refused");
+    }
 
     #[test]
     fn a_status_names_the_reason() {

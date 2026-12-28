@@ -8358,7 +8358,12 @@ impl ServerHandler for MatrixMcpService {
             return Ok(answer.into());
         }
         let call = ToolCallContext::new(self, request, context);
-        short_errors(self.tool_router.call(call).await)
+        short_errors(
+            self.tool_router
+                .call(call)
+                .await
+                .map_err(crate::upstream::full_disk),
+        )
     }
 
     async fn list_tools(
