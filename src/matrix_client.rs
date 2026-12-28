@@ -776,14 +776,18 @@ impl MatrixClientCache {
             match self.homeserver_has_device_keys(key, access_token).await {
                 Ok(false) => {}
                 Ok(true) => {
+                    warn!(
+                        route = %key.route(),
+                        device = %key.device_id,
+                        store = %choice.dir().display(),
+                        kind = %choice.kind(),
+                        "the homeserver has keys of this device, but its store is not here; \
+                         restore the store, or let the person reconnect",
+                    );
                     return Err(anyhow!(
-                        "the homeserver already holds device keys for {} but this deployment \
-                         has no Olm account for it ({} store at {}); refusing to mint a second \
-                         keypair for the same device. Restore that device's store, or \
-                         disconnect and reconnect the connector to get a new device",
-                        key.device_id,
-                        choice.kind(),
-                        choice.dir().display()
+                        "this connection's encryption keys are no longer on this server, so \
+                         nothing was read or sent; disconnect and reconnect the connector to get \
+                         a new device"
                     ));
                 }
                 Err(e) => {
@@ -2591,7 +2595,10 @@ mod tests {
             .for_user(&identity(Some(DEV_B), Some(1_000)), "t")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("second keypair"), "{err:#}");
+        assert!(
+            err.to_string().contains("reconnect the connector"),
+            "{err:#}"
+        );
         assert!(!device_dir(root.path(), MXID, DEV_B).exists());
     }
 
@@ -2826,7 +2833,10 @@ mod tests {
             .for_user(&identity(Some(DEV_B), Some(1_000)), "t")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("second keypair"), "{err:#}");
+        assert!(
+            err.to_string().contains("reconnect the connector"),
+            "{err:#}"
+        );
         assert_eq!(
             std::fs::read_dir(&dir).unwrap().count(),
             0,
@@ -2849,7 +2859,10 @@ mod tests {
             .for_user(&identity(Some(DEV_B), Some(1_000)), "t")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("second keypair"), "{err:#}");
+        assert!(
+            err.to_string().contains("reconnect the connector"),
+            "{err:#}"
+        );
         assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
@@ -2882,7 +2895,10 @@ mod tests {
             .for_user(&identity(Some(DEV_A), Some(1_000)), "t")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("second keypair"), "{err:#}");
+        assert!(
+            err.to_string().contains("reconnect the connector"),
+            "{err:#}"
+        );
         assert_eq!(
             std::fs::read_dir(&legacy).unwrap().count(),
             1,

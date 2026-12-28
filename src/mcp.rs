@@ -567,6 +567,20 @@ fn ensure_text_message(msgtype: &MessageType) -> Result<(), ErrorData> {
     }
 }
 
+/// Waits until the name, the members and the rights of a new or just joined
+/// room are here, for a few seconds at most. matrix-sdk leaves a second
+/// between two syncs, and until then the room is an "Empty Room".
+async fn details_arrived(room: &matrix_sdk::Room) {
+    let arrived = async {
+        // Synapse delivers the create event of a new room first; the rights
+        // come with the name and the rest.
+        while !room.is_state_fully_synced() || room.power_levels().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), arrived).await;
+}
+
 /// Reject message bodies that exceed [`MAX_TEXT_MESSAGE_BODY_BYTES`].
 fn validate_text_message_body(body: &str) -> Result<(), ErrorData> {
     if body.trim().is_empty() {
@@ -5701,7 +5715,7 @@ impl MatrixMcpService {
     /// once the homeserver has accepted the receipt request. If
     /// `event_id` is omitted, the latest event in the room is used.
     #[tool(
-        description = "Mark a room (or a specific event) as read.",
+        description = "Mark a room (or a specific event) as read. `get_unread_summary` follows after about a second.",
         annotations(
             title = "Mark read",
             read_only_hint = false,
@@ -7228,6 +7242,7 @@ impl MatrixMcpService {
                 .join_room_by_id_or_alias(target, &[])
                 .await
                 .map_err(|e| upstream::failed("join_room", e))?;
+            details_arrived(&room).await;
             structured_result(&JoinRoomResult {
                 room_id: room.room_id().to_string(),
             })
@@ -7436,6 +7451,7 @@ impl MatrixMcpService {
             let room_id = upstream::to_the_end(async move {
                 let room = client.create_room(req).await;
                 let room = room.map_err(|e| upstream::failed("create_room", e))?;
+                details_arrived(&room).await;
                 Ok(room.room_id().to_string())
             })
             .await?;
@@ -7556,6 +7572,7 @@ impl MatrixMcpService {
                 let room = client.create_room(req).await;
                 let room = room.map_err(|e| upstream::failed("create_room", e))?;
                 *created = Some(room.room_id().to_owned());
+                details_arrived(&room).await;
                 Ok(room.room_id().to_string())
             })
             .await?;
@@ -7674,7 +7691,9 @@ impl MatrixMcpService {
             let joined = room_id.to_string();
             upstream::to_the_end(async move {
                 let room = client.join_room_by_id(&room_id).await;
-                room.map_err(|e| upstream::failed("join_room_by_id", e))
+                let room = room.map_err(|e| upstream::failed("join_room_by_id", e))?;
+                details_arrived(&room).await;
+                Ok(())
             })
             .await?;
             structured_result(&InvitesActionResult { room_id: joined })

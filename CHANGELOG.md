@@ -14,6 +14,8 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- A new or just joined room has its name, members and rights at once; the call waits up to three seconds for them. Before, `room_info` called it "Empty Room" for a second.
+- When the encryption keys of a connection are gone, the error says in plain words to reconnect, without a path on the server.
 - Errors say what is wrong with the homeserver and what to do: too many requests, not available, unreachable, no answer in time. Before, most named only the technical cause with the address.
 - The start page and the README name the current menus of Claude and ChatGPT.
 - The id of a correction now stands for the message it corrects, in replies, reactions, pins, forwards and deletions. Before, a deletion could leave the older text standing. Corrections carry the id of their message as `replaces`.
