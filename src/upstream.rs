@@ -1,12 +1,11 @@
 //! Says in plain words why the service behind this server did not do its part.
 
-use std::error::Error as _;
 use std::future::Future;
 use std::time::Duration;
 
+use matrix_sdk::HttpError;
 use matrix_sdk::ruma::api::client::uiaa::UiaaResponse;
 use matrix_sdk::ruma::api::error::{ErrorKind, FromHttpResponseError};
-use matrix_sdk::{HttpError, reqwest};
 use rmcp::ErrorData;
 use tracing::{Instrument as _, Span};
 
@@ -29,20 +28,28 @@ pub fn status(code: u16) -> String {
 }
 
 /// Why there was no usable answer. Leaves the address out: it can hold names.
-pub fn transport(error: &reqwest::Error) -> String {
-    if error.is_connect() {
+pub fn transport(error: &::reqwest::Error) -> String {
+    no_answer(error.is_connect(), error.is_timeout(), error)
+}
+
+fn no_answer(connect: bool, timeout: bool, error: &dyn std::error::Error) -> String {
+    if connect {
         let mut cause = error.source();
         while let Some(inner) = cause.and_then(std::error::Error::source) {
             cause = Some(inner);
         }
         let cause = cause.map(|cause| format!(" ({cause})")).unwrap_or_default();
         format!("{SERVER} cannot be reached{cause}; try again in a few minutes")
-    } else if error.is_timeout() {
+    } else if timeout {
         format!("{SERVER} did not answer in time")
     } else {
         format!("the connection to {SERVER} broke off")
     }
 }
+
+/// The answer was readable, but is not what a homeserver says.
+pub const NOT_MATRIX: &str =
+    "the homeserver gave an answer that is not Matrix data, perhaps a maintenance page";
 
 const CHECK_FIRST: &str =
     "If this call changes something, check whether it did before you repeat it";
@@ -91,8 +98,14 @@ pub fn failed(what: &str, error: impl Into<matrix_sdk::Error>) -> ErrorData {
 
 fn reason(error: &HttpError) -> Option<String> {
     match error {
-        HttpError::Reqwest(error) if error.is_connect() => Some(transport(error)),
-        HttpError::Reqwest(error) => Some(format!("{}. {CHECK_FIRST}", transport(error))),
+        HttpError::Reqwest(error) => {
+            let text = no_answer(error.is_connect(), error.is_timeout(), error);
+            Some(if error.is_connect() {
+                text
+            } else {
+                format!("{text}. {CHECK_FIRST}")
+            })
+        }
         HttpError::Cached(inner) => reason(inner),
         HttpError::Api(error) => match error.as_ref() {
             FromHttpResponseError::Server(UiaaResponse::MatrixError(error)) => {
@@ -103,10 +116,9 @@ fn reason(error: &HttpError) -> Option<String> {
                     None => Some(status(error.status_code.as_u16())),
                 }
             }
-            FromHttpResponseError::Deserialization(_) => Some(format!(
-                "{SERVER} gave an answer that is not Matrix data, perhaps a maintenance page. \
-                 {CHECK_FIRST}"
-            )),
+            FromHttpResponseError::Deserialization(_) => {
+                Some(format!("{NOT_MATRIX}. {CHECK_FIRST}"))
+            }
             _ => None,
         },
         _ => None,
@@ -137,7 +149,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let get = || {
-            reqwest::Client::builder()
+            ::reqwest::Client::builder()
                 .timeout(std::time::Duration::from_millis(50))
                 .build()
                 .unwrap()

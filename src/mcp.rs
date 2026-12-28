@@ -8361,7 +8361,7 @@ impl MatrixMcpService {
             .await
             .map_err(anyhow::Error::from)
             .flatten()
-            .map_err(|e| ErrorData::internal_error(format!("build matrix client: {e:#}"), None))
+            .map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))
     }
 
     /// Fetch an HTTPS image URL and upload it to the homeserver media

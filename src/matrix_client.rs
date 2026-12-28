@@ -85,6 +85,7 @@ use crate::config::StoreConfig;
 use crate::mas::AuthenticatedIdentity;
 use crate::mcp::is_auth_expiry_signature;
 use crate::store_layout::{self, StoreChoice};
+use crate::upstream;
 
 /// What a cached client, its store, and its channel sessions are keyed by.
 ///
@@ -705,15 +706,15 @@ impl MatrixClientCache {
             .json(&body)
             .send()
             .await
-            .context("keys/query probe")?;
+            .map_err(|e| anyhow!(upstream::transport(&e)))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(anyhow!("keys/query probe returned HTTP {status}"));
+            return Err(anyhow!(upstream::status(status.as_u16())));
         }
         let mut stream = response.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("keys/query probe body")?;
+            let chunk = chunk.map_err(|e| anyhow!(upstream::transport(&e)))?;
             if buf.len() + chunk.len() > KEYS_PROBE_MAX_BYTES {
                 return Err(anyhow!("keys/query probe response exceeded the size cap"));
             }
@@ -774,8 +775,7 @@ impl MatrixClientCache {
                 }
                 Err(e) => {
                     return Err(e.context(format!(
-                        "could not establish whether {} already has keys; refusing to create \
-                         a new store for it",
+                        "cannot check whether device {} already has keys, so none are made for it",
                         key.device_id
                     )));
                 }
@@ -1011,8 +1011,7 @@ struct KeysQueryProbe {
 /// error if the body is not a well-formed response the answer can be read
 /// from. Any error refuses the mint.
 fn keys_query_lists_device(body: &[u8], mxid: &str, device: &str) -> Result<bool> {
-    let parsed: KeysQueryProbe =
-        serde_json::from_slice(body).context("keys/query probe response is malformed")?;
+    let parsed: KeysQueryProbe = serde_json::from_slice(body).context(upstream::NOT_MATRIX)?;
     // A server that could not be asked cannot have answered "no keys".
     if !parsed.failures.is_empty() {
         return Err(anyhow!(
@@ -2571,7 +2570,7 @@ mod tests {
             .for_user(&identity(Some(DEV_B), Some(1_000)), "t")
             .await
             .unwrap_err();
-        assert!(format!("{err:#}").contains("refusing"), "{err:#}");
+        assert!(format!("{err:#}").contains("none are made"), "{err:#}");
         assert!(!device_dir(root.path(), MXID, DEV_B).exists());
     }
 
@@ -2763,7 +2762,10 @@ mod tests {
                 .for_user(&identity(Some(DEV_B), Some(1_000)), "t")
                 .await
                 .unwrap_err();
-            assert!(format!("{err:#}").contains("refusing"), "{label}: {err:#}");
+            assert!(
+                format!("{err:#}").contains("none are made"),
+                "{label}: {err:#}"
+            );
             assert!(
                 !device_dir(root.path(), MXID, DEV_B).exists(),
                 "{label}: a store was created"

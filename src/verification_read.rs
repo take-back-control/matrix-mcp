@@ -3,6 +3,7 @@
 //! `/joined_members` requires current membership, unlike historical `/members`.
 //! Membership is re-read around the encryption lookup. This detects a changed
 //! view during the read; it is not an atomic lock against later room changes.
+use crate::upstream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use matrix_sdk::ruma::UserId;
@@ -55,7 +56,7 @@ async fn json_read(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|_| error("live room verification transport failed"))?;
+        .map_err(|e| error(upstream::transport(&e)))?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         // Closed text preserves the existing auth-expiry eviction behavior;
@@ -66,10 +67,7 @@ async fn json_read(
         return Ok(None);
     }
     if status != reqwest::StatusCode::OK {
-        return Err(error(format!(
-            "live room verification refused with HTTP {}",
-            status.as_u16()
-        )));
+        return Err(error(upstream::status(status.as_u16())));
     }
     if response.content_length().is_some_and(|n| n > cap as u64) {
         return Err(error("live room verification response exceeds byte bound"));
@@ -87,7 +85,7 @@ async fn json_read(
     }
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|_| error("live room verification response is not valid JSON"))
+        .map_err(|_| error(upstream::NOT_MATRIX))
 }
 
 fn members(value: Option<&Value>, user: &str, limit: u32) -> Result<Vec<String>, ErrorData> {
