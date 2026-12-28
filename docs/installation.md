@@ -60,6 +60,7 @@ Do not lose it – losing the pepper destroys all user key stores.
 services:
   matrix-mcp:
     image: ghcr.io/take-back-control/matrix-mcp:0.14.0
+    platform: linux/amd64
     ports:
       - "3000:3000"
     volumes:
