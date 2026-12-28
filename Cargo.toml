@@ -10,6 +10,8 @@ homepage = "https://github.com/take-back-control/matrix-mcp"
 publish = false
 
 [dependencies]
+# The parser of `text_markdown`, to tell text from code.
+pulldown-cmark = { version = "0.13", default-features = false }
 tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "rt", "signal", "net", "time"] }
 axum = "0.7"
 # `axum-extra` for typed Cookie / CookieJar extractors in the /setup web

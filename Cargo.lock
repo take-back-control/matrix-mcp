@@ -2051,6 +2051,7 @@ dependencies = [
  "opus",
  "percent-encoding",
  "prometheus",
+ "pulldown-cmark",
  "rand 0.8.6",
  "regex",
  "reqwest 0.12.28",

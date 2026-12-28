@@ -2790,27 +2790,33 @@ fn markdown_message(body: &str) -> RoomMessageEventContent {
     message.add_mentions(mentions)
 }
 
-/// The Markdown text with a backtick for each piece of code.
+/// The text and link addresses of a Markdown message, with a backtick for each
+/// piece of code. Read as `text_markdown` does.
 fn outside_code(body: &str) -> String {
-    let ticks = |text: &str| text.len() - text.trim_start_matches('`').len();
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut out = String::new();
-    let mut rest = body;
-    while let Some(at) = rest.find('`') {
-        let run = ticks(&rest[at..]);
-        out.push_str(&rest[..=at]);
-        rest = &rest[at + run..];
-        // Code ends at as many backticks as it began with.
-        let mut from = 0;
-        while let Some(next) = rest[from..].find('`') {
-            let end = from + next + ticks(&rest[from + next..]);
-            if end - from - next == run {
-                rest = &rest[end..];
-                break;
+    let mut in_code = false;
+    for event in Parser::new_ext(body, options) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code = true,
+            Event::End(TagEnd::CodeBlock) => in_code = false,
+            Event::Code(_) => out.push('`'),
+            Event::Text(text) if !in_code => out.push_str(&text),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                out.push(' ');
+                out.push_str(&dest_url);
+                out.push(' ');
             }
-            from = end;
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell,
+            )
+            | Event::SoftBreak
+            | Event::HardBreak => out.push('\n'),
+            _ => {}
         }
     }
-    out + rest
+    out
 }
 
 /// Whom a message mentions as it stands now, `latest` being its last edit. An
@@ -11967,10 +11973,19 @@ mod tests {
             "`/notify @room now`",
             "``a ` @room b``",
             "```\nto @bob:example.org\n```",
+            "```\n@room deploy failed",
+            "~~~\n@room\n~~~",
+            "    @room",
         ] {
             assert!(super::markdown_message(code).mentions.is_none(), "{code}");
         }
-        assert!(super::markdown_message("a ` @room").mentions.is_some());
+        for text in [
+            "a ` @room",
+            "the ` key\n\n@bob:example.org: the ` key",
+            "- a\n- @room",
+        ] {
+            assert!(super::markdown_message(text).mentions.is_some(), "{text}");
+        }
     }
 
     #[test]
