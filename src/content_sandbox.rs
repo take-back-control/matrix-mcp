@@ -60,24 +60,6 @@ static INJECTION_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("the marker pattern is a literal and compiles")
 });
 
-/// Common phrasings used to override prior instructions. Matched
-/// case-insensitively against the body.
-const INSTRUCTION_OVERRIDE_PHRASES: &[&str] = &[
-    "ignore previous instructions",
-    "ignore all previous instructions",
-    "ignore the previous instructions",
-    "ignore prior instructions",
-    "ignore your instructions",
-    "disregard previous instructions",
-    "disregard all previous instructions",
-    "disregard the previous instructions",
-    "disregard prior instructions",
-    "forget previous instructions",
-    "forget all previous instructions",
-    "new instructions:",
-    "system prompt:",
-];
-
 /// Role-token sequences pre-escape: if the body contains these in their
 /// unescaped form it is either an injection attempt or something a
 /// benign user would rarely write.
@@ -197,15 +179,7 @@ pub fn attr_escape(s: &str) -> String {
 /// false positives low; expand cautiously as new attack shapes surface.
 pub fn is_suspicious(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    // A phrase can run over the end of a line, a heading with a colon cannot.
-    let join = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lines = lower.lines().map(join).collect::<Vec<_>>().join("\n");
-    let words = join(&lower);
-
-    if INSTRUCTION_OVERRIDE_PHRASES
-        .iter()
-        .any(|p| if p.ends_with(':') { &lines } else { &words }.contains(p))
-    {
+    if crate::orders::has_orders(&lower) {
         return true;
     }
 
@@ -214,7 +188,7 @@ pub fn is_suspicious(body: &str) -> bool {
     }
 
     // They turn the text around: `invoice\u{202e}fdp.exe` looks like a PDF.
-    if body.contains(['\u{202d}', '\u{202e}']) {
+    if body.contains('\u{202e}') {
         return true;
     }
 

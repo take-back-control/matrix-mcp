@@ -28,6 +28,7 @@ mod mcp;
 mod metrics;
 mod missing;
 mod oauth_metadata;
+mod orders;
 mod rate_limit;
 mod session;
 mod session_store;

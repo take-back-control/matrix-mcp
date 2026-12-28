@@ -54,7 +54,7 @@ function bubble(m, first) {
   return h("article", { class: "c" + (first ? " first" : "") }, h("div", {}, first && h("div", { class: "av", "aria-hidden": "true" }, initial(name))),
     h("div", { style: { "min-width": "0" } }, first && h("div", { class: "who" }, h("b", {}, name), h("small", {}, home(m.e.sender)), h("time", {}, timeOf(m.e.origin_server_ts))),
       m.reply && h("div", { class: "re" }, (m.reply.e.sender || "Unknown sender") + ": " + flat(m.reply.text || m.reply.off || "")),
-      m.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders.")),
+      m.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
       h("div", { class: "say" + (m.off ? " off" : "") }, m.off || (m.kind ? `${m.kind}: ${m.text}` : m.emote ? `${name} ${m.text}` : m.text), m.edited && h("span", { class: "muted" }, " (edited)")),
       (m.reactions || threads > 0) && h("div", { class: "tags" }, [...(m.reactions || [])].map(([key, { size: n }]) => h("span", {}, n > 1 ? `${key} ${n}` : key)), threads > 0 && h("span", {}, `${threads} ${threads === 1 ? "reply" : "replies"} in thread`))));
 }
@@ -91,7 +91,7 @@ function hit(r) {
   const name = local(r.sender);
   return h("article", { class: "c first" }, h("div", { class: "av", "aria-hidden": "true" }, initial(name)), h("div", { style: { "min-width": "0" } },
     h("div", { class: "who" }, h("b", {}, name), h("small", {}, home(r.sender)), h("time", {}, short(r.origin_server_ts))),
-    r.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders.")),
+    r.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
     h("div", { class: "say" }, r.body || "This message has no text."), h("div", { class: "in" }, "In " + (r.room_name || r.room_id))));
 }
 const more = (all) => all > state.shown && showMore(() => { state.shown += 50; draw(); });
