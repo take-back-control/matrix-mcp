@@ -2779,11 +2779,14 @@ impl From<NoMessage> for ErrorData {
 /// mentions, clients still look for `@room` and for names in the text.
 fn markdown_message(body: &str) -> RoomMessageEventContent {
     let message = RoomMessageEventContent::text_markdown(body);
-    let people = named_people(body);
-    if people.is_empty() {
+    let mut mentions = Mentions::with_user_ids(named_people(body));
+    mentions.room = body
+        .split_whitespace()
+        .any(|word| word.trim_matches(|c| ".,:;!?*_()\"'".contains(c)) == "@room");
+    if mentions.user_ids.is_empty() && !mentions.room {
         return message;
     }
-    message.add_mentions(Mentions::with_user_ids(people))
+    message.add_mentions(mentions)
 }
 
 /// The people whose full id the text names, also in a matrix.to link.
@@ -3824,7 +3827,10 @@ impl MatrixMcpService {
                     _ => break original,
                 }
             };
-            let new_content = markdown_message(&params.new_body).make_replacement(&original);
+            // Always with a list, or `@room` would count anew with each edit.
+            let new_content = markdown_message(&params.new_body)
+                .add_mentions(Mentions::new())
+                .make_replacement(&original);
             let response = room
                 .send(new_content)
                 .await
@@ -11898,6 +11904,11 @@ mod tests {
             let mentions = super::markdown_message(text).mentions;
             assert_eq!(mentions.is_none(), people.is_empty(), "{text}");
         }
+        let mentions = super::markdown_message("**@room**, @bob:example.org has news")
+            .mentions
+            .unwrap();
+        assert!(mentions.room && mentions.user_ids.len() == 1);
+        assert!(super::markdown_message("see `@room`").mentions.is_none());
     }
 
     #[test]
