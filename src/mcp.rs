@@ -2790,33 +2790,24 @@ fn markdown_message(body: &str) -> RoomMessageEventContent {
     message.add_mentions(mentions)
 }
 
-/// The text and link addresses of a Markdown message, with a backtick for each
-/// piece of code. Read as `text_markdown` does.
+/// The Markdown text with a backtick for each piece of code, which is found as
+/// `text_markdown` finds it.
 fn outside_code(body: &str) -> String {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Options, Parser, Tag};
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut out = String::new();
-    let mut in_code = false;
-    for event in Parser::new_ext(body, options) {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) => in_code = true,
-            Event::End(TagEnd::CodeBlock) => in_code = false,
-            Event::Code(_) => out.push('`'),
-            Event::Text(text) if !in_code => out.push_str(&text),
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                out.push(' ');
-                out.push_str(&dest_url);
-                out.push(' ');
+    let mut from = 0;
+    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
+            out.push_str(&body[from..range.start]);
+            out.push('`');
+            if body[range.clone()].ends_with('\n') {
+                out.push('\n');
             }
-            Event::End(
-                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell,
-            )
-            | Event::SoftBreak
-            | Event::HardBreak => out.push('\n'),
-            _ => {}
+            from = range.end;
         }
     }
-    out
+    out + &body[from..]
 }
 
 /// Whom a message mentions as it stands now, `latest` being its last edit. An
@@ -11976,6 +11967,7 @@ mod tests {
             "```\n@room deploy failed",
             "~~~\n@room\n~~~",
             "    @room",
+            "\\@room",
         ] {
             assert!(super::markdown_message(code).mentions.is_none(), "{code}");
         }
@@ -11983,9 +11975,22 @@ mod tests {
             "a ` @room",
             "the ` key\n\n@bob:example.org: the ` key",
             "- a\n- @room",
+            "1. Call\n   - @room",
+            "- Owners\n  - @bob:example.org",
+            "- Run\n  ```\n  x\n  ```\n  @bob:example.org",
+            "Hi<br>@bob:example.org",
+            "<details>\n@bob:example.org\n</details>",
         ] {
             assert!(super::markdown_message(text).mentions.is_some(), "{text}");
         }
+        // Not emphasis, but the name of a bridged person.
+        let mentions = super::markdown_message("@_oftc_bob_:matrix.org please look")
+            .mentions
+            .unwrap();
+        assert_eq!(
+            mentions.user_ids.first().unwrap().as_str(),
+            "@_oftc_bob_:matrix.org"
+        );
     }
 
     #[test]
