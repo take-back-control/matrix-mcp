@@ -70,6 +70,9 @@ pub const CHANGE_TIME: Duration = Duration::from_mins(2);
 /// A download has a minute of its own, after the event was read.
 pub const DOWNLOAD_TIME: Duration = Duration::from_secs(90);
 
+/// After this time a deletion begins no further edit of the message.
+pub const EDITS_TIME: Duration = Duration::from_secs(100);
+
 /// After this time a bulk send begins no further room.
 pub const BULK_TIME: Duration = Duration::from_secs(45);
 
@@ -80,7 +83,7 @@ pub const TRIES: usize = 3;
 /// The body of a tool.
 pub trait Body<T>: Future<Output = Result<T, ErrorData>> + Send + Sized {
     /// Runs for at most `limit`, so that the caller gets an answer. Stops the
-    /// work, so not for tools that must not end halfway.
+    /// work; steps that belong together go into [`to_the_end`].
     fn within(
         self,
         limit: Duration,
@@ -103,6 +106,17 @@ pub trait Body<T>: Future<Output = Result<T, ErrorData>> + Send + Sized {
 }
 
 impl<T, F: Future<Output = Result<T, ErrorData>> + Send> Body<T> for F {}
+
+/// Runs steps that belong together, such as making a chat and marking it as a
+/// direct one, even when the time of the tool runs out in between.
+pub async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ErrorData>> + Send + 'static,
+) -> Result<T, ErrorData> {
+    let limit = CHANGE_TIME + Duration::from_secs(30);
+    tokio::spawn(work.within(limit, Span::current()))
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+}
 
 /// A failed call to the homeserver. `what` is kept for the rarer causes.
 pub fn failed(what: &str, error: impl Into<matrix_sdk::Error>) -> ErrorData {

@@ -157,6 +157,9 @@ struct CachedClient {
     _slot: ClientSlot,
     client: Arc<Client>,
     sync_task: JoinHandle<()>,
+    /// Whether this client has had an answer to a sync.
+    synced: Arc<AtomicBool>,
+    built: Instant,
     /// Periodic event-cache shrink; see [`event_cache_shrinker`]. Aborted in
     /// `Drop` alongside `sync_task`.
     shrink_task: JoinHandle<()>,
@@ -254,6 +257,9 @@ const DRAIN_POLL: Duration = Duration::from_millis(50);
 /// can take longer; the sync goes on in the background and a later call finds
 /// its result.
 const FIRST_SYNC_CEILING: Duration = Duration::from_secs(30);
+/// How long a call waits for the messages that came while no client was running.
+/// Longer only if the homeserver is not available, and then older ones help.
+const CATCH_UP_CEILING: Duration = Duration::from_secs(20);
 const FIRST_SYNC_POLL: Duration = Duration::from_millis(100);
 
 /// How many clients one MAS subject may have at once. A client is a set of
@@ -620,21 +626,27 @@ impl MatrixClientCache {
         }
     }
 
-    /// Before the first sync a client knows no rooms and has not uploaded its
-    /// device keys, so wait for it before anything is read or checked.
+    /// Before its first sync a client has not uploaded its device keys, and it
+    /// knows no rooms or only what the store held when the client before it
+    /// ended. So wait for it before anything is read or checked.
     async fn ready(&self, key: &ClientKey, cached: Arc<CachedClient>) -> Result<Arc<Client>> {
         let started = Instant::now();
-        while !cached.keys_checked.load(Ordering::Acquire)
-            && cached
-                .client
-                .state_store()
-                .get_kv_data(StateStoreDataKey::SyncToken)
-                .await
-                .context("read the sync token")?
-                .is_none()
+        while !cached.synced.load(Ordering::Acquire)
             // A sync that ended had its token rejected; the call reports that.
             && !cached.sync_task.is_finished()
         {
+            // From the start of the client: not every call waits again.
+            if cached.built.elapsed() >= CATCH_UP_CEILING
+                && cached
+                    .client
+                    .state_store()
+                    .get_kv_data(StateStoreDataKey::SyncToken)
+                    .await
+                    .context("read the sync token")?
+                    .is_some()
+            {
+                break;
+            }
             if started.elapsed() >= FIRST_SYNC_CEILING {
                 return Err(anyhow!(
                     "the first sync of this account has not finished; retry in a minute"
@@ -892,8 +904,10 @@ impl MatrixClientCache {
         let route = key.route();
         // Never sent on: `ended` resolves when the task drops the sender.
         let (running, ended) = oneshot::channel::<()>();
+        let synced = Arc::new(AtomicBool::new(false));
+        let has_synced = Arc::clone(&synced);
         let sync_task = tokio::spawn(async move {
-            sync_watchdog(sync_weak, route).await;
+            sync_watchdog(sync_weak, route, &has_synced).await;
             drop(running);
         });
         let shrink_task = tokio::spawn(event_cache_shrinker(
@@ -907,6 +921,8 @@ impl MatrixClientCache {
             _slot: slot,
             client: client_arc,
             sync_task,
+            synced,
+            built: Instant::now(),
             shrink_task,
             access_token_hash: token_hash(access_token),
             mas_subject: identity.mas_subject.clone(),
@@ -1037,10 +1053,6 @@ const BACKOFF_INIT: Duration = Duration::from_secs(1);
 /// Maximum backoff duration — we never wait longer than this between retries.
 const BACKOFF_CAP: Duration = Duration::from_mins(1);
 
-/// A sync that ran this long before it failed had worked. Failing alone takes
-/// up to three tries.
-const SYNC_WORKED: Duration = Duration::from_mins(3);
-
 /// Compute the next exponential-backoff duration.
 ///
 /// Doubles `prev`, saturating at `BACKOFF_CAP`. Pure function — easy to unit
@@ -1117,7 +1129,8 @@ async fn shrink_event_caches(client: &Client) -> usize {
 /// Runs `client.sync(SyncSettings::default())` in a loop. On success (rare;
 /// sync normally runs forever) the watchdog exits cleanly. On error it logs a
 /// warning and retries after an exponentially increasing delay, capped at
-/// `BACKOFF_CAP`. The backoff resets once a sync ran for `SYNC_WORKED`.
+/// `BACKOFF_CAP`. The backoff resets once the homeserver answered in between.
+/// The first answer sets `synced`.
 ///
 /// The client is held via a `Weak<Client>`. Once the owning `Arc` inside the
 /// `MatrixClientCache` is dropped the watchdog detects the failed upgrade and
@@ -1125,7 +1138,7 @@ async fn shrink_event_caches(client: &Client) -> usize {
 ///
 /// No message contents are ever logged — only envelope-level metadata (mxid,
 /// error string).
-async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String) {
+async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String, synced: &AtomicBool) {
     let mut backoff = BACKOFF_INIT;
     let mut attempt: u32 = 0;
 
@@ -1136,9 +1149,16 @@ async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String) {
             return;
         };
 
-        let settings = matrix_sdk::config::SyncSettings::default();
-        let since = std::time::Instant::now();
-        match client.sync(settings).await {
+        // At once also if there is nothing new: calls wait for the first answer.
+        let settings =
+            matrix_sdk::config::SyncSettings::default().ignore_timeout_on_first_sync(true);
+        let worked = AtomicBool::new(false);
+        let answered = |_| {
+            worked.store(true, Ordering::Release);
+            synced.store(true, Ordering::Release);
+            std::future::ready(matrix_sdk::LoopCtrl::Continue)
+        };
+        match client.sync_with_callback(settings, answered).await {
             Ok(()) => {
                 // `sync` returning Ok means the server closed the stream
                 // gracefully. This is rare but not an error.
@@ -1147,7 +1167,7 @@ async fn sync_watchdog(weak: std::sync::Weak<Client>, route: String) {
             }
             Err(e) => {
                 // It worked in between, so this is a new disturbance.
-                if since.elapsed() > SYNC_WORKED {
+                if worked.load(Ordering::Acquire) {
                     (backoff, attempt) = (BACKOFF_INIT, 0);
                 }
                 attempt = attempt.saturating_add(1);
@@ -2409,6 +2429,13 @@ mod tests {
             assert!(
                 client.get_room(&synced_room).is_some(),
                 "generation {generation} answered before its first sync"
+            );
+            // The store of the one before knows the room, but not what came since.
+            assert!(
+                cache.inner.read().await[&key]
+                    .synced
+                    .load(Ordering::Acquire),
+                "generation {generation} answered from the store"
             );
             // Control: alive while cached, or every "freed" below is vacuous.
             assert_eq!(witnesses[generation].strong_count(), 1);

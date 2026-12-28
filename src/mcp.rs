@@ -31,7 +31,6 @@ use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::client::search::search_events;
 use matrix_sdk::ruma::api::client::threads::get_threads::v1::IncludeThreads;
-use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::events::relation::RelationType;
@@ -42,6 +41,7 @@ use matrix_sdk::ruma::events::room::message::{
 };
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
+use matrix_sdk::ruma::events::{Mentions, StateEventType};
 use std::collections::HashMap;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -69,7 +69,9 @@ use crate::matrix_client::MatrixClientCache;
 use crate::missing::{short_errors, wrong_arguments};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
-use crate::upstream::{self, BULK_TIME, Body as _, CHANGE_TIME, DOWNLOAD_TIME, READ_TIME};
+use crate::upstream::{
+    self, BULK_TIME, Body as _, CHANGE_TIME, DOWNLOAD_TIME, EDITS_TIME, READ_TIME,
+};
 use crate::url_safety;
 use crate::views;
 
@@ -567,6 +569,9 @@ fn ensure_text_message(msgtype: &MessageType) -> Result<(), ErrorData> {
 
 /// Reject message bodies that exceed [`MAX_TEXT_MESSAGE_BODY_BYTES`].
 fn validate_text_message_body(body: &str) -> Result<(), ErrorData> {
+    if body.trim().is_empty() {
+        return Err(ErrorData::invalid_params("the message has no text", None));
+    }
     let len = body.len();
     if len > MAX_TEXT_MESSAGE_BODY_BYTES {
         return Err(ErrorData::invalid_params(
@@ -1313,6 +1318,7 @@ pub struct SendTextMessageParams {
     pub room_id: String,
     /// Message body. Rendered as Markdown for the `formatted_body` and
     /// kept as-is for the plaintext `body`.
+    /// A full user id such as `@bob:example.com` in it notifies that person.
     /// Bodies larger than 64 KiB are rejected.
     pub body: String,
     /// Optional event id to reply to. When set, the message is sent as
@@ -1758,9 +1764,16 @@ async fn change_power_level(room: &Room, user_id: &UserId, level: i64) -> Result
     Ok(())
 }
 
+/// Old rooms can hold a level as text.
+fn stored_level(level: &serde_json::Value) -> Option<i64> {
+    level
+        .as_i64()
+        .or_else(|| level.as_str()?.trim().parse().ok())
+}
+
 /// The default level needs no entry.
 fn set_level(content: &mut serde_json::Value, user_id: &str, level: i64) {
-    let default = content["users_default"].as_i64().unwrap_or(0);
+    let default = stored_level(&content["users_default"]).unwrap_or(0);
     if !content["users"].is_object() {
         content["users"] = serde_json::json!({});
     }
@@ -2762,28 +2775,58 @@ impl From<NoMessage> for ErrorData {
     }
 }
 
-/// The message a person sees for `event_id`: for a correction the message it
-/// corrects, as `message_edit` returns and the timeline lists the id of the
-/// correction. A correction by someone else counts for nothing, so it is not
-/// followed.
-fn no_readable_message(
-    event: &matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
-    event_id: &EventId,
-) -> ErrorData {
+/// A message from Markdown. Clients notify only the people it lists as mentioned.
+fn markdown_message(body: &str) -> RoomMessageEventContent {
+    RoomMessageEventContent::text_markdown(body)
+        .add_mentions(Mentions::with_user_ids(named_people(body)))
+}
+
+/// The people whose full id the text names, also in a matrix.to link.
+fn named_people(body: &str) -> Vec<matrix_sdk::ruma::OwnedUserId> {
+    body.split(|c: char| c.is_whitespace() || "()[]<>{},;\"'".contains(c))
+        .filter_map(|word| {
+            let word = word.rsplit_once('/').map_or(word, |(_, end)| end);
+            let id = word.trim_matches(|c| ".:!?*_".contains(c));
+            UserId::parse(id).ok()
+        })
+        .collect()
+}
+
+fn shortened(text: &str, max: usize) -> String {
+    let mut short: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        short.push('…');
+    }
+    short
+}
+
+type RawEvent = matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>;
+
+fn is_deleted(event: &RawEvent) -> bool {
+    let unsigned = event.get_field::<serde_json::Value>("unsigned");
+    unsigned.is_ok_and(|u| u.is_some_and(|u| u.get("redacted_because").is_some()))
+}
+
+fn no_readable_message(event: &RawEvent, event_id: &EventId) -> ErrorData {
     let kind = event.get_field::<String>("type").ok().flatten();
     ErrorData::invalid_params(
         match kind.as_deref() {
+            _ if is_deleted(event) => format!("{event_id} was deleted"),
             Some("m.room.encrypted") => format!(
                 "{event_id} cannot be decrypted here, so its text is not known; request_room_keys \
                  can fetch the key from another device of yours"
             ),
-            Some("m.room.message") => format!("{event_id} was deleted or holds no message"),
+            Some("m.room.message") => format!("{event_id} holds no message"),
             _ => format!("{event_id} is not a message"),
         },
         None,
     )
 }
 
+/// The message a person sees for `event_id`: for a correction the message it
+/// corrects, as `message_edit` returns and the timeline lists the id of the
+/// correction. A correction by someone else counts for nothing, so it is not
+/// followed.
 async fn corrected_message(
     room: &Room,
     mut event_id: OwnedEventId,
@@ -2865,8 +2908,7 @@ async fn own_edits(
 ) -> (Vec<OwnedEventId>, bool) {
     let mut edits = Vec::new();
     // The homeserver lists no edits of a message that is already deleted.
-    let unsigned = target.raw().get_field::<serde_json::Value>("unsigned");
-    if unsigned.is_ok_and(|u| u.is_some_and(|u| u.get("redacted_because").is_some())) {
+    if is_deleted(target.raw()) {
         return (edits, false);
     }
     let sender = target.sender();
@@ -3644,7 +3686,7 @@ impl MatrixMcpService {
             let client = self.client_for(&ctx).await?;
             let (_, room) = resolve_room(&client, &params.room_id, "room_id")?;
 
-            let mut content = RoomMessageEventContent::text_markdown(&params.body);
+            let mut content = markdown_message(&params.body);
             if let Some(reply_target) = params.reply_to_event_id.as_deref() {
                 let reply_event_id: OwnedEventId = reply_target.parse().map_err(|e| {
                     ErrorData::invalid_params(
@@ -3777,8 +3819,7 @@ impl MatrixMcpService {
                     _ => break original,
                 }
             };
-            let new_content = RoomMessageEventContent::text_markdown(&params.new_body)
-                .make_replacement(&original);
+            let new_content = markdown_message(&params.new_body).make_replacement(&original);
             let response = room
                 .send(new_content)
                 .await
@@ -4498,7 +4539,8 @@ impl MatrixMcpService {
                     // higher of the two.
                     let server = room.unread_notification_counts();
                     let unread_notifications = server.notification_count;
-                    let unread_mentions = server.highlight_count;
+                    // The homeserver sees no mentions in an encrypted room.
+                    let unread_mentions = room.num_unread_mentions().max(server.highlight_count);
                     let unread_messages = room.num_unread_messages().max(unread_notifications);
                     if unread_notifications == 0 && unread_mentions == 0 && unread_messages == 0 {
                         return None;
@@ -4662,7 +4704,7 @@ impl MatrixMcpService {
                         latest_sender,
                         latest_origin_server_ts,
                         unread_notifications: server.notification_count,
-                        unread_mentions: server.highlight_count,
+                        unread_mentions: room.num_unread_mentions().max(server.highlight_count),
                     })
                 })
                 .collect();
@@ -5713,18 +5755,43 @@ impl MatrixMcpService {
                         (target_event_id, Vec::new(), false)
                     }
                 };
-            let response = room
-                .redact(&target_event_id, params.reason.as_deref(), None)
-                .await
-                .map_err(|e| upstream::failed("room.redact", e))?;
+            let deadline = tokio::time::Instant::from_std(started) + EDITS_TIME;
+            let redact = async |id: &EventId| {
+                tokio::time::timeout_at(deadline, room.redact(id, params.reason.as_deref(), None))
+                    .await
+            };
+            // Once it is deleted, nothing but this answer names its edits.
+            let response = match redact(&target_event_id).await {
+                Ok(Ok(response)) => response,
+                failed => {
+                    let mut error = failed.map_or_else(
+                        |_| {
+                            ErrorData::internal_error(
+                                "the homeserver did not answer in time; check whether the message \
+                                 is deleted",
+                                None,
+                            )
+                        },
+                        |answer| {
+                            answer.map_or_else(
+                                |e| upstream::failed("room.redact", e),
+                                |_| ErrorData::internal_error("deleted", None),
+                            )
+                        },
+                    );
+                    if !edits.is_empty() {
+                        error.message =
+                            format!("{}. Not deleted: its edits {edits:?}", error.message).into();
+                    }
+                    return Err(error);
+                }
+            };
             let mut remaining_edits = Vec::new();
             for edit in edits {
                 // Charge one write-token per edit, as for every room of a broadcast.
-                if self.rate_limit_check(&ctx, Category::Write).is_err()
-                    || room
-                        .redact(&edit, params.reason.as_deref(), None)
-                        .await
-                        .is_err()
+                if tokio::time::Instant::now() >= deadline
+                    || self.rate_limit_check(&ctx, Category::Write).is_err()
+                    || !matches!(redact(&edit).await, Ok(Ok(_)))
                 {
                     remaining_edits.push(edit.to_string());
                 }
@@ -5861,9 +5928,9 @@ impl MatrixMcpService {
             let creators = rules.privileged_creators.iter().flatten();
             structured_result(&AdminGetPowerLevelsResult {
                 creators: creators.map(ToString::to_string).collect(),
-                users_default: levels["users_default"].as_i64().unwrap_or(0),
+                users_default: stored_level(&levels["users_default"]).unwrap_or(0),
                 users: users
-                    .filter_map(|(user, level)| Some((user.clone(), level.as_i64()?)))
+                    .filter_map(|(user, level)| Some((user.clone(), stored_level(level)?)))
                     .collect(),
             })
         }
@@ -6462,11 +6529,12 @@ impl MatrixMcpService {
                 ));
             }
             let client = self.client_for(&ctx).await?;
+            let begun = Instant::now();
             let mut outcomes: Vec<SendBulkOutcome> = Vec::with_capacity(params.room_ids.len());
             let mut seen = HashSet::new();
             for rid_str in params.room_ids.iter().filter(|id| seen.insert(*id)) {
                 outcomes.push(
-                    self.send_to_one_of_many(&ctx, &client, rid_str, &params.body, started)
+                    self.send_to_one_of_many(&ctx, &client, rid_str, &params.body, begun)
                         .await,
                 );
             }
@@ -6537,6 +6605,7 @@ impl MatrixMcpService {
                     None,
                 ));
             }
+            let begun = Instant::now();
             let mut outcomes: Vec<SendBulkOutcome> = Vec::new();
             for room in joined {
                 let rid_str = room.room_id().to_string();
@@ -6563,7 +6632,7 @@ impl MatrixMcpService {
                     continue;
                 }
                 outcomes.push(
-                    self.send_to_one_of_many(&ctx, &client, &rid_str, &params.body, started)
+                    self.send_to_one_of_many(&ctx, &client, &rid_str, &params.body, begun)
                         .await,
                 );
             }
@@ -7214,12 +7283,14 @@ impl MatrixMcpService {
                 req.initial_state =
                     vec![InitialStateEvent::with_empty_state_key(enc_content).to_raw_any()];
             }
-            let room = client
-                .create_room(req)
-                .await
-                .map_err(|e| upstream::failed("create_room", e))?;
+            let room_id = upstream::to_the_end(async move {
+                let room = client.create_room(req).await;
+                let room = room.map_err(|e| upstream::failed("create_room", e))?;
+                Ok(room.room_id().to_string())
+            })
+            .await?;
             structured_result(&RoomCreateResult {
-                room_id: room.room_id().to_string(),
+                room_id,
                 existing: None,
                 with_others: Vec::new(),
             })
@@ -7274,7 +7345,7 @@ impl MatrixMcpService {
             // One call at a time for the same two people. The rooms known here
             // lack a new one until the next sync, so it is remembered.
             let created = recent_dm(&mxid_for_audit, &user_id);
-            let mut created = created.lock().await;
+            let mut created = created.lock_owned().await;
             let known = created.as_ref().and_then(|id| client.get_room(id));
             let mut found: Vec<Room> = client
                 .get_dm_rooms(&user_id)
@@ -7331,13 +7402,15 @@ impl MatrixMcpService {
             );
             req.initial_state =
                 vec![InitialStateEvent::with_empty_state_key(enc_content).to_raw_any()];
-            let room = client
-                .create_room(req)
-                .await
-                .map_err(|e| upstream::failed("create_room", e))?;
-            *created = Some(room.room_id().to_owned());
+            let room_id = upstream::to_the_end(async move {
+                let room = client.create_room(req).await;
+                let room = room.map_err(|e| upstream::failed("create_room", e))?;
+                *created = Some(room.room_id().to_owned());
+                Ok(room.room_id().to_string())
+            })
+            .await?;
             structured_result(&RoomCreateResult {
-                room_id: room.room_id().to_string(),
+                room_id,
                 existing: None,
                 with_others,
             })
@@ -7435,10 +7508,7 @@ impl MatrixMcpService {
             // match that contract and prevent the tool from being used
             // as a generic join (use `join_room` for that).
             let room = client.get_room(&room_id).ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("no pending invite for {room_id} in the SDK cache"),
-                    None,
-                )
+                ErrorData::invalid_params(format!("no pending invite for {room_id}"), None)
             })?;
             if room.state() != matrix_sdk::RoomState::Invited {
                 return Err(ErrorData::invalid_params(
@@ -7451,13 +7521,13 @@ impl MatrixMcpService {
                     None,
                 ));
             }
-            client
-                .join_room_by_id(&room_id)
-                .await
-                .map_err(|e| upstream::failed("join_room_by_id", e))?;
-            structured_result(&InvitesActionResult {
-                room_id: room_id.to_string(),
+            let joined = room_id.to_string();
+            upstream::to_the_end(async move {
+                let room = client.join_room_by_id(&room_id).await;
+                room.map_err(|e| upstream::failed("join_room_by_id", e))
             })
+            .await?;
+            structured_result(&InvitesActionResult { room_id: joined })
         }
         .within(CHANGE_TIME, span.clone())
         .await;
@@ -8687,7 +8757,7 @@ impl MatrixMcpService {
         let room = client
             .get_room(&room_id)
             .ok_or_else(|| format!("not joined to {room_id}"))?;
-        let content = RoomMessageEventContent::text_markdown(body);
+        let content = markdown_message(body);
         room.send(content)
             .await
             .map(|r| r.response.event_id.to_string())
@@ -8748,8 +8818,6 @@ impl MatrixMcpService {
         result
     }
 
-    /// Body for `room_pin_message` / `room_unpin_message`. `add`
-    /// selects which.
     /// One room of a bulk send. Charges one write-token per room; a room that
     /// is not tried says so, so that nothing is hidden from the caller.
     async fn send_to_one_of_many(
@@ -8758,12 +8826,12 @@ impl MatrixMcpService {
         client: &matrix_sdk::Client,
         room_id: &str,
         body: &str,
-        started: Instant,
+        begun: Instant,
     ) -> SendBulkOutcome {
-        let sent = if self.rate_limit_check(ctx, Category::Write).is_err() {
-            Err("rate_limited".to_owned())
-        } else if started.elapsed() > BULK_TIME {
+        let sent = if begun.elapsed() > BULK_TIME {
             Err("not sent: the rooms before took too long; send to this one again".to_owned())
+        } else if self.rate_limit_check(ctx, Category::Write).is_err() {
+            Err("rate_limited".to_owned())
         } else {
             tokio::time::timeout(CHANGE_TIME, self.send_text_to_room(client, room_id, body))
                 .await
@@ -8782,6 +8850,8 @@ impl MatrixMcpService {
         }
     }
 
+    /// Body for `room_pin_message` / `room_unpin_message`. `add`
+    /// selects which.
     async fn toggle_pin(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -9190,56 +9260,57 @@ impl MatrixMcpService {
             )
             .await?;
 
-            let client = client.upgrade().ok_or_else(|| {
-                ErrorData::internal_error(
-                    "the Matrix session was refreshed during the speech synthesis and nothing \
+            // The synthesis has a time limit of its own.
+            let send = async move {
+                let client = client.upgrade().ok_or_else(|| {
+                    ErrorData::internal_error(
+                        "the Matrix session was refreshed during the speech synthesis and nothing \
                      was sent; call the tool again",
-                    None,
-                )
-            })?;
-            let (_, room) = resolve_room(&client, &params.room_id, "room_id")?;
+                        None,
+                    )
+                })?;
+                let (_, room) = resolve_room(&client, &params.room_id, "room_id")?;
 
-            // Transcode Chatterbox's WAV into Ogg/Opus so Element
-            // renders this as a voice-memo bubble. WAV-mimetype voice
-            // messages show as generic attachments in most clients
-            // regardless of the MSC3245 voice flag.
-            let (ogg_bytes, duration, waveform_samples) = encode_speech(wav_bytes).await?;
-            let ogg_len = ogg_bytes.len();
-            let mime_type: mime::Mime = MIME_OPUS.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
-            let source = upload_for_room(&room, &mime_type, ogg_bytes).await?;
-            let mxc_uri = mxc_uri_of(&source);
+                // Transcode Chatterbox's WAV into Ogg/Opus so Element
+                // renders this as a voice-memo bubble. WAV-mimetype voice
+                // messages show as generic attachments in most clients
+                // regardless of the MSC3245 voice flag.
+                let (ogg_bytes, duration, waveform_samples) = encode_speech(wav_bytes).await?;
+                let ogg_len = ogg_bytes.len();
+                let mime_type: mime::Mime =
+                    MIME_OPUS.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                let source = upload_for_room(&room, &mime_type, ogg_bytes).await?;
+                let mxc_uri = mxc_uri_of(&source);
 
-            let body = params.caption.clone().unwrap_or_else(|| {
-                let trimmed = params.input.trim();
-                let mut t: String = trimmed.chars().take(BODY_FALLBACK_MAX_CHARS).collect();
-                if trimmed.chars().count() > BODY_FALLBACK_MAX_CHARS {
-                    t.push('…');
-                }
-                t
-            });
-            let mut info = AudioInfo::new();
-            info.mimetype = Some(MIME_OPUS.to_owned());
-            info.size = UInt::try_from(ogg_len).ok();
-            info.duration = Some(duration);
-            let mut content = AudioMessageEventContent::new(body, source);
-            content.info = Some(Box::new(info));
-            content.voice = Some(UnstableVoiceContentBlock::new());
-            let waveform = waveform_samples
-                .into_iter()
-                .map(UnstableAmplitude::new)
-                .collect();
-            content.audio = Some(UnstableAudioDetailsContentBlock::new(duration, waveform));
+                let body = params
+                    .caption
+                    .clone()
+                    .unwrap_or_else(|| shortened(params.input.trim(), BODY_FALLBACK_MAX_CHARS));
+                let mut info = AudioInfo::new();
+                info.mimetype = Some(MIME_OPUS.to_owned());
+                info.size = UInt::try_from(ogg_len).ok();
+                info.duration = Some(duration);
+                let mut content = AudioMessageEventContent::new(body, source);
+                content.info = Some(Box::new(info));
+                content.voice = Some(UnstableVoiceContentBlock::new());
+                let waveform = waveform_samples
+                    .into_iter()
+                    .map(UnstableAmplitude::new)
+                    .collect();
+                content.audio = Some(UnstableAudioDetailsContentBlock::new(duration, waveform));
 
-            let send_resp = room
-                .send(RoomMessageEventContent::new(MessageType::Audio(content)))
-                .await
-                .map_err(|e| upstream::failed("room.send", e))?;
-            structured_result(&SendMediaResult {
-                event_id: send_resp.response.event_id.to_string(),
-                mxc_uri,
-            })
+                let send_resp = room
+                    .send(RoomMessageEventContent::new(MessageType::Audio(content)))
+                    .await
+                    .map_err(|e| upstream::failed("room.send", e))?;
+                structured_result(&SendMediaResult {
+                    event_id: send_resp.response.event_id.to_string(),
+                    mxc_uri,
+                })
+            };
+            send.within(CHANGE_TIME, tracing::Span::current()).await
         }
-        .within(CHANGE_TIME, span.clone())
+        .instrument(span.clone())
         .await;
 
         self.react_to_auth_expiry(&ctx, &mut result).await;
@@ -11809,6 +11880,20 @@ mod tests {
     }
 
     #[test]
+    fn a_full_id_in_a_text_is_a_mention() {
+        for (text, people) in [
+            ("@bob:example.org: which one?", vec!["@bob:example.org"]),
+            (
+                "Ask **@bob:example.org**, [Al](https://matrix.to/#/@al:example.org).",
+                vec!["@bob:example.org", "@al:example.org"],
+            ),
+            ("@bob or `@bob:example.org` or a@bob:example.org", vec![]),
+        ] {
+            assert_eq!(super::named_people(text), people, "{text}");
+        }
+    }
+
+    #[test]
     fn a_level_is_changed_and_the_rest_is_kept() {
         let mut levels = serde_json::json!({
             "users_default": 10, "users": {"@a:x": 100, "@b:x": 50}, "org.example": {"k": 1}
@@ -11821,6 +11906,11 @@ mod tests {
                 "users_default": 10, "users": {"@a:x": 100, "@c:x": 25}, "org.example": {"k": 1}
             })
         );
+        let mut old = serde_json::json!({"users_default": "10", "users": {"@a:x": "100"}});
+        assert_eq!(super::stored_level(&old["users"]["@a:x"]), Some(100));
+        super::set_level(&mut old, "@c:x", 0);
+        super::set_level(&mut old, "@a:x", 10);
+        assert_eq!(old["users"], serde_json::json!({"@c:x": 0}));
         let mut none = serde_json::json!({});
         super::set_level(&mut none, "@c:x", 25);
         assert_eq!(none, serde_json::json!({"users": {"@c:x": 25}}));

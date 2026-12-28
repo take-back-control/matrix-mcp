@@ -264,7 +264,8 @@ power level.
       "mxid": "@alice:example.com",
       "display_name": "Alice",
       "avatar_url": "mxc://example.com/abc",
-      "power_level": 100
+      "power_level": 100,
+      "is_room_creator": false
     }
   ],
   "total": 42

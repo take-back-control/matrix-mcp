@@ -22,11 +22,16 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
-- A request is tried three times, and a tool that only reads answers within 50 seconds (`download_attachment` within 90), one that changes something within two minutes. Before, a call could hang for up to 15 minutes while the homeserver was busy or in maintenance.
+- The first call after a pause, a restart or a new sign-in waits for the messages that came in the meantime. Before, it could answer with old unread counts or miss an invite.
+- A request is tried three times, and a tool that only reads answers within 50 seconds (`download_attachment` within 90), one that changes something mostly within two minutes (speech synthesis and bulk sends can take longer). Before, a call could hang for up to 15 minutes while the homeserver was busy or in maintenance.
 - `ignore_user`, `unignore_user` and `admin_set_power_level` change the list that the homeserver has. Before, two changes shortly after each other could undo the first one, and the lists showed an older state.
 - `room_members` gives the power level that is set. Before, it was scaled so that the highest one in the room was 100.
 - `send_bulk` and `send_broadcast` name the rooms they did not get to when the homeserver is slow.
-- A reply to, edit of or forward of a message that cannot be decrypted says so.
+- A reply to, edit of or forward of a message that cannot be decrypted or was deleted says so.
+- A full user id in a message, such as `@bob:example.org`, notifies that person as mentioned.
+- `unread_mentions` counts mentions in encrypted rooms too. Before, it was always 0 there.
+- A message without text is refused.
+- Power levels that an old room holds as text are read.
 - `message_forward` and `search_messages` use the corrected text of a message.
 - A correction that cannot be read is reported as `edit_unreadable`, and such a message is not forwarded.
 - Pins that name a correction are found when the message is unpinned, and pin calls say whether anything changed.
