@@ -825,9 +825,10 @@ impl MatrixClientCache {
                 sqlite_store_config(&store_path, choice.passphrase()),
                 None::<&Path>,
             );
-        if let Some(config) = self.request_config {
-            builder = builder.request_config(config);
-        }
+        builder = builder.request_config(
+            self.request_config
+                .unwrap_or_else(|| RequestConfig::new().retry_limit(upstream::TRIES)),
+        );
         let client = builder.build().await.context("build matrix-sdk client")?;
 
         let session = MatrixSession {

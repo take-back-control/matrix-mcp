@@ -22,7 +22,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
-- Every tool answers within 50 seconds, and within 5 minutes when it moves files or writes to many rooms. Before, a call could hang for up to 15 minutes while the homeserver was busy or in maintenance.
+- A request is tried three times, and a tool that only reads answers within 50 seconds. Before, a call could hang for up to 15 minutes while the homeserver was busy or in maintenance.
 - `message_forward` and `search_messages` use the corrected text of a message.
 - A correction that cannot be read is reported as `edit_unreadable`, and such a message is not forwarded.
 - Pins that name a correction are found when the message is unpinned, and pin calls say whether anything changed.

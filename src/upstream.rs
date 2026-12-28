@@ -38,7 +38,12 @@ fn no_answer(connect: bool, timeout: bool, error: &dyn std::error::Error) -> Str
         while let Some(inner) = cause.and_then(std::error::Error::source) {
             cause = Some(inner);
         }
-        let cause = cause.map(|cause| format!(" ({cause})")).unwrap_or_default();
+        let cause = match cause.map(ToString::to_string) {
+            // The text of a certificate error lists host names.
+            Some(text) if text.contains("certificate") => " (its certificate is not valid)".into(),
+            Some(text) => format!(" ({text})"),
+            None => String::new(),
+        };
         format!("{SERVER} cannot be reached{cause}; try again in a few minutes")
     } else if timeout {
         format!("{SERVER} did not answer in time")
@@ -54,15 +59,17 @@ pub const NOT_MATRIX: &str =
 const CHECK_FIRST: &str =
     "If this call changes something, check whether it did before you repeat it";
 
-/// The time a tool gets. The SDK repeats a request for up to 15 minutes while
-/// the homeserver answers with 429 or a 5xx, and callers give up long before.
-pub const TOOL_TIME: Duration = Duration::from_secs(50);
-/// The same for tools that move files or send to many rooms.
-pub const LONG_TOOL_TIME: Duration = Duration::from_mins(5);
+/// The time a tool that only reads gets; callers do not wait much longer.
+pub const READ_TIME: Duration = Duration::from_secs(50);
+
+/// Tries per request. Without a limit the SDK repeats one for up to 15 minutes
+/// while the homeserver answers with 429 or a 5xx.
+pub const TRIES: usize = 3;
 
 /// The body of a tool.
 pub trait Body<T>: Future<Output = Result<T, ErrorData>> + Send + Sized {
-    /// Runs for at most `limit`, so that the caller gets an answer.
+    /// Runs for at most `limit`, so that the caller gets an answer. **Only for
+    /// tools that change nothing**: it would stop others halfway.
     fn within(
         self,
         limit: Duration,
@@ -113,7 +120,11 @@ fn reason(error: &HttpError) -> Option<String> {
                     Some(ErrorKind::LimitExceeded(_)) => Some(status(429)),
                     // The homeserver gave its own reason.
                     Some(_) => None,
-                    None => Some(status(error.status_code.as_u16())),
+                    None => Some(match error.status_code.as_u16() {
+                        // The proxy gave up; the homeserver may have gone on.
+                        code @ (502 | 504) => format!("{}. {CHECK_FIRST}", status(code)),
+                        code => status(code),
+                    }),
                 }
             }
             FromHttpResponseError::Deserialization(_) => {
@@ -175,6 +186,8 @@ mod tests {
                 "too many",
             ),
             (502, "<html>nginx</html>", "not available right now"),
+            (504, "<html>nginx</html>", "check whether it did"),
+            (503, "<html>nginx</html>", "not available right now"),
             (
                 403,
                 r#"{"errcode":"M_FORBIDDEN","error":"no"}"#,
@@ -194,7 +207,7 @@ mod tests {
             let client = matrix_sdk::Client::builder()
                 .homeserver_url(server.uri())
                 .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
-                .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+                .request_config(matrix_sdk::config::RequestConfig::new().retry_limit(TRIES))
                 .build()
                 .await
                 .unwrap();
@@ -202,6 +215,7 @@ mod tests {
                 "#a:example.org".try_into().unwrap(),
             );
             let error = client.send(request).await.unwrap_err();
+            assert!(server.received_requests().await.unwrap().len() <= TRIES);
             let message = failed("get_alias", error).message;
             assert!(message.contains(word), "{message}");
             assert!(!message.contains("nginx"), "{message}");
