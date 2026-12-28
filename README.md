@@ -104,7 +104,7 @@ Arguments and return shapes for the most-used tools are in
 ## Quick start
 
 ```sh
-docker run --rm -p 3000:3000 --env-file .env \
+docker run --rm --platform linux/amd64 -p 3000:3000 --env-file .env \
   -v matrix-mcp-store:/var/lib/matrix-mcp \
   ghcr.io/take-back-control/matrix-mcp:latest
 ```
@@ -210,7 +210,7 @@ A tool that is switched off is missing from the list and refused when called, on
 To check your settings without starting the server:
 
 ```sh
-docker run --rm --env-file .env ghcr.io/take-back-control/matrix-mcp:latest --check-config
+docker run --rm --platform linux/amd64 --env-file .env ghcr.io/take-back-control/matrix-mcp:latest --check-config
 ```
 
 ## Security
@@ -256,7 +256,7 @@ debugging and recovery for accounts with no human:
 | | |
 |---|---|
 | MCP protocol | 2024-11-05 to 2025-11-25, negotiated via `initialize`; no 2026-07-28 or `server/discover` |
-| SDK | rmcp 3.9.0, matrix-sdk 0.20.1 |
+| SDK | rmcp 3, matrix-sdk 0.20.1 |
 | Rust | 1.96 (lint with 1.98.0, as CI does) |
 
 ## Development
