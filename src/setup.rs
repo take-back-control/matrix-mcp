@@ -936,7 +936,8 @@ async fn current_session(state: &SetupState, jar: &CookieJar) -> Option<SetupSes
     guard.get(&session_id).cloned()
 }
 
-/// Insert a new pending session entry, enforcing the hard cap.
+/// Insert a new pending session entry, enforcing the hard cap. It replaces an
+/// older one of the same person, so that nobody can fill the map alone.
 ///
 /// Returns `true` on success. If the map is at or above `SESSIONS_MAX_PENDING`,
 /// expired entries are pruned first; if it's still full after pruning,
@@ -946,6 +947,7 @@ fn insert_pending_session(
     session_id: String,
     session: SetupSession,
 ) -> bool {
+    map.retain(|_, held| held.mas_subject != session.mas_subject);
     if map.len() >= SESSIONS_MAX_PENDING {
         prune_expired_sessions(map);
     }
@@ -999,8 +1001,7 @@ async fn exchange_and_introspect(
     if !status.is_success() {
         return Err(anyhow!("MAS /oauth2/token {status}: {body}"));
     }
-    let parsed: TokenResponse =
-        serde_json::from_str(&body).with_context(|| format!("parse token body: {body}"))?;
+    let parsed: TokenResponse = serde_json::from_str(&body).context("parse token body")?;
 
     // Introspect the freshly-issued token to get the stable MAS subject,
     // device id, and mxid. Reuses the existing MasIntrospectionClient so we

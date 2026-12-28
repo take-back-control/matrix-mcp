@@ -25,7 +25,7 @@
 //! [`PublicResolver`], which applies the check to the addresses it connects
 //! to. It skips the resolver for IP-literal URLs; step (2) covers those.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::Result;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -51,6 +51,15 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 // CGNAT (100.64.0.0/10) — used by Tailscale and similar.
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
+                // 0.0.0.0/8 (current network), 198.18.0.0/15 (benchmarking),
+                // and 240.0.0.0/4 (reserved) are not globally reachable.
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+                || v4.octets()[0] >= 240
+                // Deprecated 6to4 relay anycast range.
+                || (v4.octets()[0..3] == [192, 88, 99])
+                // 192.0.0.0/24 (IETF protocol assignments).
+                || (v4.octets()[0..3] == [192, 0, 0])
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -60,13 +69,23 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 // and `is_documentation` are still nightly in current MSRV.
                 // The segment checks below cover those ranges manually.
                 || {
-                    let s = v6.segments()[0];
+                    let [s, s1, .., hi, lo] = v6.segments();
                     // fc00::/7 (ULA) — segment starts 1111 110x
                     (s & 0xfe00) == 0xfc00
-                        // fe80::/10 (link-local) — segment starts 1111 1110 10
-                        || (s & 0xffc0) == 0xfe80
+                        // fe80::/10 (link-local) and fec0::/10 (site-local)
+                        || (s & 0xff80) == 0xfe80
+                        // 2002::/16 (6to4, embeds an IPv4 address)
+                        || s == 0x2002
                         // 2001:db8::/32 (documentation)
-                        || s == 0x2001 && v6.segments()[1] == 0x0db8
+                        || s == 0x2001 && s1 == 0x0db8
+                        // 64:ff9b:1::/48 (NAT64 with a prefix of the network's own)
+                        || v6.segments()[..3] == [0x64, 0xff9b, 1]
+                        // 64:ff9b::/96 (NAT64): check the embedded IPv4, which
+                        // is public for ordinary hosts on a DNS64 network.
+                        || v6.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                            && is_private_or_local_ip(IpAddr::V4(Ipv4Addr::from(
+                                (u32::from(hi) << 16) | u32::from(lo),
+                            )))
                 }
                 // IPv4-mapped (::ffff:0:0/96): pull out the v4 and recurse.
                 || v6
@@ -93,10 +112,9 @@ async fn resolve_public_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     }
     for sa in &addrs {
         if is_private_or_local_ip(sa.ip()) {
-            anyhow::bail!(
-                "refusing to fetch from {host} (resolves to non-public IP {})",
-                sa.ip()
-            );
+            // Only the log says which: the caller may be nobody of this network.
+            tracing::debug!(ip = %sa.ip(), "address to fetch from is not public");
+            anyhow::bail!("refusing to fetch from {host} (its address is not public)");
         }
     }
     Ok(addrs)
@@ -193,6 +211,32 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_benchmark_and_reserved_ranges_are_blocked() {
+        for ip in [
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(192, 0, 0, 1),
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(198, 19, 255, 254),
+            Ipv4Addr::new(240, 0, 0, 1),
+        ] {
+            assert!(is_private_or_local_ip(IpAddr::V4(ip)), "{ip}");
+        }
+    }
+
+    #[test]
+    fn ipv6_forms_that_embed_a_private_ipv4_are_blocked() {
+        for (ip, blocked) in [
+            ("64:ff9b::a9fe:a9fe", true),
+            ("64:ff9b::10.0.0.1", true),
+            ("64:ff9b::1.1.1.1", false),
+            ("2002:a00:1::1", true),
+            ("fec0::1", true),
+        ] {
+            assert_eq!(is_private_or_local_ip(ip.parse().unwrap()), blocked, "{ip}");
+        }
+    }
+
+    #[test]
     fn ipv6_loopback_and_ula_blocked() {
         assert!(is_private_or_local_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         // fc00::/7 (ULA)
@@ -236,7 +280,10 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("non-public IP"), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("address is not public"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

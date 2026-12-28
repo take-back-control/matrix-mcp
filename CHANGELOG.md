@@ -22,6 +22,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
+- **Security:** one person can no longer use up all places on the setup page, more reserved addresses are refused for files from a URL, and an unreadable sign-in answer is not copied to the log.
 - The first call after a pause, a restart or a new sign-in waits for the messages that came in the meantime. Before, it could answer with old unread counts or miss an invite.
 - A request is tried three times, and a tool that only reads answers within 50 seconds (`download_attachment` within 90), one that changes something mostly within two minutes (speech synthesis and bulk sends can take longer). Before, a call could hang for up to 15 minutes while the homeserver was busy or in maintenance.
 - `ignore_user`, `unignore_user` and `admin_set_power_level` change the list that the homeserver has. Before, two changes shortly after each other could undo the first one, and the lists showed an older state.
