@@ -28,7 +28,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 - `room_members` gives the power level that is set. Before, it was scaled so that the highest one in the room was 100.
 - `send_bulk` and `send_broadcast` name the rooms they did not get to when the homeserver is slow.
 - A reply to, edit of or forward of a message that cannot be decrypted or was deleted says so.
-- A full user id in a message, such as `@bob:example.org`, notifies that person as mentioned, and `@room` the whole room, also in a reply.
+- A full user id in a message, such as `@bob:example.org`, notifies that person as mentioned, and `@room` the whole room, also in a reply. An edit notifies only those whom the message did not mention before, and names inside code notify nobody.
 - `unread_mentions` counts mentions in encrypted rooms too. Before, it was always 0 there.
 - A message without text is refused.
 - Power levels that an old room holds as text are read.

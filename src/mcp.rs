@@ -37,7 +37,7 @@ use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
     AddMentions, ForwardThread, ImageMessageEventContent, MessageType, OriginalRoomMessageEvent,
-    Relation, ReplyWithinThread, RoomMessageEventContent,
+    Relation, ReplacementMetadata, ReplyWithinThread, RoomMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
@@ -2779,6 +2779,7 @@ impl From<NoMessage> for ErrorData {
 /// mentions, clients still look for `@room` and for names in the text.
 fn markdown_message(body: &str) -> RoomMessageEventContent {
     let message = RoomMessageEventContent::text_markdown(body);
+    let body = &outside_code(body);
     let mut mentions = Mentions::with_user_ids(named_people(body));
     mentions.room = body
         .split_whitespace()
@@ -2787,6 +2788,52 @@ fn markdown_message(body: &str) -> RoomMessageEventContent {
         return message;
     }
     message.add_mentions(mentions)
+}
+
+/// The Markdown text with a backtick for each piece of code.
+fn outside_code(body: &str) -> String {
+    let ticks = |text: &str| text.len() - text.trim_start_matches('`').len();
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(at) = rest.find('`') {
+        let run = ticks(&rest[at..]);
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + run..];
+        // Code ends at as many backticks as it began with.
+        let mut from = 0;
+        while let Some(next) = rest[from..].find('`') {
+            let end = from + next + ticks(&rest[from + next..]);
+            if end - from - next == run {
+                rest = &rest[end..];
+                break;
+            }
+            from = end;
+        }
+    }
+    out + rest
+}
+
+/// Whom a message mentions as it stands now, `latest` being its last edit. An
+/// edit notifies only those who are not among them.
+async fn already_mentioned(
+    room: &Room,
+    original: &OriginalRoomMessageEvent,
+    latest: Option<OwnedEventId>,
+) -> Option<Mentions> {
+    let mentions = |content: &serde_json::Value| {
+        let stored = content.get("m.mentions").cloned();
+        stored
+            .and_then(|stored| serde_json::from_value(stored).ok())
+            .or_else(|| markdown_message(content.get("body")?.as_str()?).mentions)
+    };
+    if let Some(id) = latest
+        && let Ok(edit) = room.event(&id, None).await
+        && let Ok(Some(content)) = edit.raw().get_field::<serde_json::Value>("content")
+        && let Some(new) = content.get("m.new_content")
+    {
+        return mentions(new);
+    }
+    mentions(&serde_json::to_value(&original.content).ok()?)
 }
 
 /// The people whose full id the text names, also in a matrix.to link.
@@ -3792,7 +3839,7 @@ impl MatrixMcpService {
             let caller_user_id = client
                 .user_id()
                 .ok_or_else(|| ErrorData::internal_error("matrix client has no user_id", None))?;
-            let original = loop {
+            let (original, latest) = loop {
                 let target_tle = room
                     .event(&event_id, None)
                     .await
@@ -3822,15 +3869,22 @@ impl MatrixMcpService {
                 }
                 ensure_text_message(&original.content.msgtype)?;
                 // Clients ignore an edit of an edit, so follow it to the message.
-                match original.content.relates_to {
-                    Some(Relation::Replacement(edit)) => event_id = edit.event_id,
-                    _ => break original,
+                if let Some(Relation::Replacement(edit)) = original.content.relates_to {
+                    event_id = edit.event_id;
+                    continue;
                 }
+                let unsigned = target_tle.raw().get_field::<serde_json::Value>("unsigned");
+                let latest = unsigned.ok().flatten().and_then(|unsigned| {
+                    let id = unsigned.pointer("/m.relations/m.replace/event_id")?;
+                    id.as_str()?.parse().ok()
+                });
+                break (original, latest);
             };
             // Always with a list, or `@room` would count anew with each edit.
+            let known = already_mentioned(&room, &original, latest).await;
             let new_content = markdown_message(&params.new_body)
                 .add_mentions(Mentions::new())
-                .make_replacement(&original);
+                .make_replacement(ReplacementMetadata::new(original.event_id, known));
             let response = room
                 .send(new_content)
                 .await
@@ -11908,7 +11962,15 @@ mod tests {
             .mentions
             .unwrap();
         assert!(mentions.room && mentions.user_ids.len() == 1);
-        assert!(super::markdown_message("see `@room`").mentions.is_none());
+        for code in [
+            "see `@room`",
+            "`/notify @room now`",
+            "``a ` @room b``",
+            "```\nto @bob:example.org\n```",
+        ] {
+            assert!(super::markdown_message(code).mentions.is_none(), "{code}");
+        }
+        assert!(super::markdown_message("a ` @room").mentions.is_some());
     }
 
     #[test]
