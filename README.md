@@ -51,7 +51,7 @@ stores:
 | `me_set_avatar` | write · destructive · reaches others | Set this user's Matrix avatar from an HTTPS URL. |
 | `me_set_displayname` | write · destructive · reaches others | Set this user's Matrix display name. |
 | `message_edit` | write · destructive · reaches others | Edit a previously-sent text message (new body replaces the original via m.replace). Images, files, audio and video cannot be edited. |
-| `message_forward` | write · additive · reaches others | Forward the text body of a message into another room (text only; media is not re-uploaded). |
+| `message_forward` | write · additive · reaches others | Forward the text of a message into another room. |
 | `read_reactions` | read · reaches others | Read the reactions (m.annotation relations) on a Matrix event. |
 | `read_message` | read · reaches others | Read one message by its id. |
 | `read_recent_messages` | read · reaches others | Read recent events (newest first) from a Matrix room. |

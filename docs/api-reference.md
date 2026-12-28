@@ -420,7 +420,8 @@ The edits of the message by its own sender, and edits of these edits, are
 redacted too. `remaining_edits` lists those that could not be and still hold the
 text; redact each of them. `edits_unknown: true` means that the edits could not
 all be listed, for example because the message was already deleted or has ten or
-more edits.
+more edits. `message_not_found: true` means that the homeserver shows no event
+with this id, so probably nothing was deleted.
 
 ---
 

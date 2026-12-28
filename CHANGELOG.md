@@ -14,6 +14,8 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- `message_forward` says when the message has a file, which it does not send along.
+- `redact_message` says when the homeserver knows no message with this id. Before, it looked like a deletion.
 - An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
 - A new or just joined room has its name, members and rights at once; the call waits up to three seconds for them. Before, `room_info` called it "Empty Room" for a second.
 - When the encryption keys of a connection are gone, the error says in plain words to reconnect, without a path on the server.

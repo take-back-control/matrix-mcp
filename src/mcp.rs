@@ -31,6 +31,7 @@ use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::client::search::search_events;
 use matrix_sdk::ruma::api::client::threads::get_threads::v1::IncludeThreads;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::events::relation::RelationType;
@@ -1386,6 +1387,9 @@ pub struct MessageForwardParams {
 pub struct MessageForwardResult {
     /// Event id of the new event in the target room.
     pub event_id: String,
+    /// `true` if the message has a file. Only its caption or name was sent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub file_left_out: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2764,6 +2768,10 @@ pub struct RedactMessageResult {
     /// still hold the text.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub edits_unknown: bool,
+    /// `true` if the homeserver shows no event with this id in the room.
+    /// Then probably nothing was deleted: check the id and the room.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub message_not_found: bool,
 }
 
 /// Why [`corrected_message`] found no message.
@@ -4014,7 +4022,7 @@ impl MatrixMcpService {
     /// top-level message. Media (images / files / video / audio) is
     /// not re-uploaded — only the plaintext body is carried over.
     #[tool(
-        description = "Forward the text body of a message into another room (text only; media is not re-uploaded).",
+        description = "Forward the text of a message into another room. A file is not sent along; `file_left_out` in the answer says so.",
         annotations(
             title = "Forward message",
             read_only_hint = false,
@@ -4084,6 +4092,13 @@ impl MatrixMcpService {
                 .map_err(|e| upstream::failed("room.send", e))?;
             structured_result(&MessageForwardResult {
                 event_id: response.response.event_id.to_string(),
+                file_left_out: matches!(
+                    source_content.msgtype,
+                    MessageType::Audio(_)
+                        | MessageType::File(_)
+                        | MessageType::Image(_)
+                        | MessageType::Video(_)
+                ),
             })
         }
         .within(CHANGE_TIME, span.clone())
@@ -5902,6 +5917,7 @@ impl MatrixMcpService {
                 })?;
             // Before the redaction: afterwards the homeserver lists none.
             let mut original_remains = None;
+            let mut message_not_found = false;
             let (target_event_id, edits, all_listed) =
                 match corrected_message(&room, target_event_id.clone()).await {
                     Ok((id, event)) => {
@@ -5909,8 +5925,13 @@ impl MatrixMcpService {
                         (id, edits, all_listed)
                     }
                     Err(error) => {
-                        if let NoMessage::Original(id, _) = error {
-                            original_remains = Some(id.to_string());
+                        match error {
+                            NoMessage::Original(id, _) => original_remains = Some(id.to_string()),
+                            // The homeserver accepts a redaction of any id.
+                            NoMessage::Unreadable(e) => {
+                                message_not_found =
+                                    matches!(e.client_api_error_kind(), Some(ErrorKind::NotFound));
+                            }
                         }
                         (target_event_id, Vec::new(), false)
                     }
@@ -5961,6 +5982,7 @@ impl MatrixMcpService {
                 original_remains,
                 remaining_edits,
                 edits_unknown: !all_listed,
+                message_not_found,
             })
         }
         .within(CHANGE_TIME, span.clone())
@@ -10800,6 +10822,22 @@ mod tests {
             )
             .await;
         }
+        let mut file = message("$file", None, none());
+        file["content"] = serde_json::json!({
+            "msgtype": "m.file", "body": "The list", "filename": "list.txt",
+            "url": "mxc://example.org/1",
+        });
+        for (id, status, body) in [
+            ("$file", 200, file),
+            (
+                "$nowhere",
+                404,
+                serde_json::json!({"errcode": "M_NOT_FOUND", "error": "Event not found."}),
+            ),
+        ] {
+            let path = format!("v3/rooms/{ROOM}/event/{id}");
+            answer(&hs, "GET", &path, status, body).await;
+        }
         let edits = format!("/_matrix/client/v1/rooms/{ROOM}/relations/$orig/m.replace");
         let mut strangers = message("$x", Some("$orig"), none());
         strangers["sender"] = "@x:example.org".into();
@@ -10925,6 +10963,23 @@ mod tests {
                 deleted,
                 serde_json::json!({"event_id": "$sent", "edits_unknown": true}),
                 "{id}"
+            );
+        }
+
+        let nowhere = call!(service.redact_message, ctx(),
+            {"room_id": ROOM, "event_id": "$nowhere"})
+        .unwrap();
+        assert_eq!(nowhere["message_not_found"], true, "{nowhere}");
+        for (id, file_left_out) in [("$file", Some(true)), ("$orig", None)] {
+            let forwarded = call!(service.message_forward, ctx(),
+                {"source_room_id": ROOM, "event_id": id, "target_room_id": ROOM})
+            .unwrap();
+            assert_eq!(
+                forwarded
+                    .get("file_left_out")
+                    .and_then(serde_json::Value::as_bool),
+                file_left_out,
+                "{id}: {forwarded}"
             );
         }
 
