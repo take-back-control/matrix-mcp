@@ -17,7 +17,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 - Errors say what is wrong with the homeserver and what to do: too many requests, not available, unreachable, no answer in time. Before, most named only the technical cause with the address.
 - The start page and the README name the current menus of Claude and ChatGPT.
 - The id of a correction now stands for the message it corrects, in replies, reactions, pins, forwards and deletions. Before, a deletion could leave the older text standing. Corrections carry the id of their message as `replaces`.
-- Lists of messages and search results show the first 4,000 characters of a message and how many more there are; `read_message` shows all. Before, 100 long messages made an answer of 25 MB.
+- Lists of messages and threads and search results show the first 4,000 characters of a message and how many more there are; `read_message` shows all, and `message_edit` refuses to write a cut text back. Before, 100 long messages made an answer of 25 MB.
 - `room_create_dm` returns an encrypted direct chat that is there already, with nobody else in it, instead of making another one. Chats with a bot or bridge in them are named in `with_others`.
 - A call that lacks fields inside an object or a list is told all of them at once.
 
