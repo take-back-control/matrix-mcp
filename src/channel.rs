@@ -2272,6 +2272,7 @@ mod tests {
     /// `read_event`'s fixed `$e` cannot express two events in one batch.
     fn event_with(id: &str, ts: u64, content: &serde_json::Value) -> crate::mcp::ReadEvent {
         crate::mcp::ReadEvent {
+            sent: None,
             event_id: Some(id.to_owned()),
             sender: Some("@a:example.com".to_owned()),
             origin_server_ts: Some(ts),
@@ -3330,6 +3331,7 @@ mod tests {
 
     fn read_event(content: &serde_json::Value) -> crate::mcp::ReadEvent {
         crate::mcp::ReadEvent {
+            sent: None,
             event_id: Some("$e".to_owned()),
             sender: Some("@a:example.com".to_owned()),
             origin_server_ts: None,

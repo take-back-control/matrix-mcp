@@ -232,7 +232,7 @@ docker run --rm --platform linux/amd64 --env-file .env ghcr.io/take-back-control
   so treat the logs as private. Do not run with `RUST_LOG=debug` in
   production: the MCP SDK logs full tool results at debug level.
 - **Message content:** each message body is also returned wrapped and escaped in
-  `untrusted_body` (the raw event stays in `event`), and text that looks like a
+  `untrusted_body` (`read_message` also returns the raw event), and text that looks like a
   prompt injection is marked `suspicious`.
   `/channel` delivers nothing until the account lists allowed senders in its
   own account data.

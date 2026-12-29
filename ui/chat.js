@@ -20,6 +20,12 @@ function own(text, quoted) {
   const top = /^(?:> .*\n)+\n?/.exec(text)?.[0];
   return top && flat(top.replace(/^> (?:<[^>]*> )?/gm, "")) === flat(quoted || "") ? text.slice(top.length) : text;
 }
+/** The text of a message, out of the wrap that marks it for the model. */
+function textOf(e) {
+  if (typeof e.untrusted_body !== "string") return null;
+  const text = e.untrusted_body.replace(/^<matrix:message [^>]*>\n/, "").replace(/\n<\/matrix:message>$/, "");
+  return e.suspicious ? text.replace(/&(lt|gt|#91|#93);/g, (_, name) => ({ lt: "<", gt: ">", "#91": "[", "#93": "]" })[name]) : text;
+}
 /** Turns raw events into messages: edits replace the text, reactions are counted. */
 function messages(events) {
   const list = [], by = new Map(), edits = [], reactions = [];
@@ -29,9 +35,10 @@ function messages(events) {
     if (raw.type === "m.reaction") { if (rel.key) reactions.push([rel, e.sender]); continue; }
     if (rel.rel_type === "m.replace") { edits.push([rel.event_id, e, content["m.new_content"]?.body]); continue; }
     if (raw.type !== "m.room.message" && raw.type !== "m.sticker") continue;
-    if (typeof content.body !== "string") { list.push({ e, off: raw.unsigned?.redacted_because ? "This message was deleted." : "This message has no text." }); continue; }
+    const text = textOf(e);
+    if (text === null) { list.push({ e, off: raw.unsigned?.redacted_because ? "This message was deleted." : "This message has no text." }); continue; }
     const kind = raw.type === "m.sticker" ? "Sticker" : FILES[content.msgtype];
-    list.push({ e, kind, text: content.body, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
+    list.push({ e, kind, text, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
   }
   for (const m of list) if (m.e.event_id) by.set(m.e.event_id, m);
   for (const m of list) if ((m.reply = by.get(m.e.in_reply_to)) && m.text) m.text = own(m.text, m.reply.text);

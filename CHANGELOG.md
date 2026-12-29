@@ -16,6 +16,13 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- `read_recent_messages` and `read_thread` give each text once, in `untrusted_body`; `event` no longer
+  repeats it, nor the sender, time and ids, and `sent` is the time as a date. A page is about a quarter
+  of its old size. `read_message` still returns the whole event.
+- `read_recent_messages` returns what people wrote. Joins, names, rights and deletions come with
+  `room_changes: true`.
+- `invites_list` says whether an invite is for a direct chat, and `invites_accept` returns the room's
+  name.
 - `search_messages` says in its answer how many encrypted rooms it could not search. Before, an empty result read as if nobody had written the word.
 - A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
 - When the disk of the server is full, the error says so, also for each room of `send_bulk` and `send_broadcast`. Before, it named neither the server nor what to do, and after a restart it showed a path.
