@@ -39,7 +39,7 @@ function messages(events) {
     const text = textOf(e);
     if (text === null) { list.push({ e, off: raw.unsigned?.redacted_because ? "This message was deleted." : "This message has no text." }); continue; }
     const kind = raw.type === "m.sticker" ? "Sticker" : FILES[content.msgtype];
-    list.push({ e, kind, text, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
+    list.push({ e, kind, text, edited: e.edited, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
   }
   for (const m of list) if (m.e.event_id) by.set(m.e.event_id, m);
   for (const m of list) if ((m.reply = by.get(m.e.in_reply_to)) && m.text) m.text = own(m.text, m.reply.text);
@@ -100,7 +100,7 @@ function hit(r) {
   return h("article", { class: "c first" }, h("div", { class: "av", "aria-hidden": "true" }, initial(name)), h("div", { style: { "min-width": "0" } },
     h("div", { class: "who" }, h("b", {}, name), h("small", {}, home(r.sender)), h("time", {}, short(r.origin_server_ts))),
     r.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
-    h("div", { class: "say" }, r.body || "This message has no text."), h("div", { class: "in" }, "In " + (r.room_name || r.room_id))));
+    h("div", { class: "say" }, textOf(r) || "This message has no text."), h("div", { class: "in" }, "In " + (r.room_name || r.room_id))));
 }
 const more = (all) => all > state.shown && showMore(() => { state.shown += 50; draw(); });
 function draw() {

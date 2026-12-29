@@ -16,6 +16,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- `search_messages` looks in messages only, gives each text once and leaves out `body`; lists leave out a correction when the corrected message is there.
 - `read_recent_messages` and `read_thread` give each text once, in `untrusted_body`; `event` no longer
   repeats it, nor the sender, time and ids, and `sent` is the time as a date. A page is about a quarter
   of its old size. `read_message` still returns the whole event.
