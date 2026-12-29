@@ -2322,11 +2322,16 @@ fn as_newest(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> Optio
             | "m.rtc.notification"
             | "org.matrix.msc4075.rtc.notification"
     );
+    // A readable answer that names another message is a message. An encrypted one
+    // is a poll answer or a step of a verification.
     let correction = content
         .get("m.relates_to")
         .and_then(|relation| relation.get("rel_type"))
         .and_then(|kind| kind.as_str())
-        .is_some_and(|kind| matches!(kind, "m.replace" | "m.annotation" | "m.reference"));
+        .is_some_and(|kind| {
+            matches!(kind, "m.replace" | "m.annotation")
+                || (kind == "m.reference" && event_type == "m.room.encrypted")
+        });
     let verification = content
         .get("msgtype")
         .is_some_and(|kind| kind == "m.key.verification.request");
@@ -2392,12 +2397,17 @@ fn corrected(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> Optio
 async fn newest_message(client: &matrix_sdk::Client, room: &matrix_sdk::Room) -> Newest {
     let received = async {
         let (cache, _handles) = client.event_cache()?.room(room.room_id()).await.ok()?;
-        if let Some(found) = cache.rfind_map_event_in_memory_by(as_newest).await.ok()? {
-            return Some(found);
-        }
         // Only the last events are in memory after a start and every quarter of
         // an hour. They can all be reactions, so look at the ones before.
-        cache.pagination().run_backwards_once(50).await.ok()?;
+        for _ in 0..10 {
+            if let Some(found) = cache.rfind_map_event_in_memory_by(as_newest).await.ok()? {
+                return Some(found);
+            }
+            let earlier = cache.pagination().run_backwards_once(50).await.ok()?;
+            if earlier.reached_start {
+                break;
+            }
+        }
         cache.rfind_map_event_in_memory_by(as_newest).await.ok()?
     };
     // Boxed: the SDK's paging makes a large future.
@@ -2572,6 +2582,9 @@ pub struct ListRecentActivityResult {
     /// Lets the caller distinguish "no activity matched" from
     /// "you joined no rooms".
     pub total_joined_rooms: usize,
+    /// Says what to do about messages that cannot be read here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5187,9 +5200,11 @@ impl MatrixMcpService {
             });
             rooms.truncate(limit);
             let count = rooms.len();
+            let note = unreadable_note(rooms.iter().filter(|r| r.latest_unreadable).count());
             let res = structured_result(&ListRecentActivityResult {
                 rooms,
                 total_joined_rooms,
+                note,
             });
             Ok::<_, ErrorData>((res, count))
         }
@@ -7508,8 +7523,12 @@ impl MatrixMcpService {
                 .collect();
 
             let found = hits.len();
-            let hits = without_corrections(hits, |hit| {
-                (hit.event_id.as_deref(), hit.replaces.as_deref(), hit.edited)
+            let hits = without_corrections(hits, |hit| Shown {
+                id: hit.event_id.as_deref(),
+                replaces: hit.replaces.as_deref(),
+                edited: hit.edited,
+                sender: hit.sender.as_deref(),
+                at: hit.origin_server_ts,
             });
             let count = hits.len();
             let total = server_total.map_or(count as u64, |total| {
@@ -10082,21 +10101,46 @@ fn without_ids(body: &mut String) {
     }
 }
 
+/// What [`without_corrections`] needs of a listed message.
+struct Shown<'a> {
+    id: Option<&'a str>,
+    replaces: Option<&'a str>,
+    edited: Option<bool>,
+    sender: Option<&'a str>,
+    at: Option<u64>,
+}
+
 /// Leaves out a correction when the message it corrects is there and shows
-/// the current text. `parts` gives the id, the corrected id and `edited`.
-fn without_corrections<T>(
-    list: Vec<T>,
-    parts: impl for<'a> Fn(&'a T) -> (Option<&'a str>, Option<&'a str>, Option<bool>),
-) -> Vec<T> {
-    let current: HashSet<String> = list
-        .iter()
-        .filter_map(|item| match parts(item) {
-            (Some(id), _, Some(true)) => Some(id.to_owned()),
-            _ => None,
-        })
-        .collect();
+/// the current text, or when there is a later one by the same sender.
+fn without_corrections<T>(list: Vec<T>, shown: impl for<'a> Fn(&'a T) -> Shown<'a>) -> Vec<T> {
+    let mut current: HashSet<String> = HashSet::new();
+    let mut latest: HashMap<(String, String), (Option<u64>, String)> = HashMap::new();
+    for item in list.iter().map(&shown) {
+        let Some(id) = item.id else { continue };
+        if item.edited == Some(true) {
+            current.insert(id.to_owned());
+        }
+        if let Some(replaces) = item.replaces {
+            let by = (
+                replaces.to_owned(),
+                item.sender.unwrap_or_default().to_owned(),
+            );
+            let this = (item.at, id.to_owned());
+            let kept = latest.entry(by).or_insert_with(|| this.clone());
+            // As the homeserver decides: the later one, then the greater id.
+            if this > *kept {
+                *kept = this;
+            }
+        }
+    }
+    let latest: HashSet<String> = latest.into_values().map(|(_, id)| id).collect();
     list.into_iter()
-        .filter(|item| parts(item).1.is_none_or(|id| !current.contains(id)))
+        .filter(|item| {
+            let item = shown(item);
+            item.replaces.is_none_or(|replaces| {
+                !current.contains(replaces) && item.id.is_none_or(|id| latest.contains(id))
+            })
+        })
         .collect()
 }
 
@@ -10181,12 +10225,12 @@ fn listed(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
         event.event.iter_mut().for_each(cut_all);
         event.untrusted_body.iter_mut().for_each(cut_text);
     }
-    without_corrections(events, |event| {
-        (
-            event.event_id.as_deref(),
-            event.replaces.as_deref(),
-            event.edited,
-        )
+    without_corrections(events, |event| Shown {
+        id: event.event_id.as_deref(),
+        replaces: event.replaces.as_deref(),
+        edited: event.edited,
+        sender: event.sender.as_deref(),
+        at: event.origin_server_ts,
     })
 }
 
@@ -10797,6 +10841,35 @@ mod tests {
     /// The unread list showed the user's own joining as the newest event of an
     /// encrypted room, and the last readable text although newer ones came.
     #[test]
+    fn of_two_corrections_only_the_later_one_is_listed() {
+        type Item = (&'static str, &'static str, &'static str, u64);
+        const fn shown(item: &Item) -> super::Shown<'_> {
+            super::Shown {
+                id: Some(item.0),
+                replaces: if item.1.is_empty() {
+                    None
+                } else {
+                    Some(item.1)
+                },
+                edited: None,
+                sender: Some(item.2),
+                at: Some(item.3),
+            }
+        }
+        let list = vec![
+            ("$c1", "$a", "@alice", 1),
+            ("$c2", "$a", "@alice", 2),
+            ("$fake", "$a", "@bob", 3),
+            ("$other", "", "@alice", 4),
+        ];
+        let ids: Vec<_> = super::without_corrections(list, shown)
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(ids, ["$c2", "$fake", "$other"]);
+    }
+
+    #[test]
     fn the_newest_message_passes_over_everything_that_is_none() {
         let event = |kind: &str, content: serde_json::Value| {
             matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
@@ -10850,6 +10923,11 @@ mod tests {
         ] {
             assert_eq!(newest(kind, content), None, "{kind}");
         }
+        // A bot's message that names another one is a message.
+        let named = serde_json::json!({"body": "Build failed", "msgtype": "m.text",
+            "m.relates_to": {"rel_type": "m.reference", "event_id": "$first"}});
+        assert!(newest("m.room.message", named.clone()).is_some());
+        assert_eq!(newest("m.room.encrypted", named), None);
         let correction = serde_json::json!({
             "body": "* x",
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$first"},

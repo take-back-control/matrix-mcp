@@ -44,6 +44,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
+- Lists and searches show only the latest of several corrections of a message, also when the message itself is not among the results.
 - More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
 - The hits of a search no longer wait for the count of encrypted rooms, and a suspicious reason of a deletion or old room name marks the entry.
 - A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
