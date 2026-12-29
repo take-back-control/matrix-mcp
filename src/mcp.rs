@@ -1944,6 +1944,9 @@ pub struct InvitesActionResult {
     /// The name of the room now joined.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// The name looks like an attempt to give instructions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspicious: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2198,6 +2201,35 @@ pub struct SearchMessagesResult {
     /// Present when rooms of the search are encrypted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// The rooms that a search over `only` or all joined rooms could not read. The
+/// client may not know yet whether a room is encrypted, so it asks then.
+async fn left_out(client: &matrix_sdk::Client, only: Option<&str>) -> Option<String> {
+    use futures::StreamExt as _;
+    let rooms: Vec<Room> = client
+        .joined_rooms()
+        .into_iter()
+        .filter(|room| only.is_none_or(|id| room.room_id().as_str() == id))
+        .collect();
+    if let Some(id) = only
+        && rooms.is_empty()
+    {
+        return Some(format!(
+            "You are not in {id} now. If it was encrypted, its messages were not searched."
+        ));
+    }
+    let encrypted = futures::stream::iter(rooms)
+        .map(|room| async move {
+            room.latest_encryption_state()
+                .await
+                .is_ok_and(|state| state.is_encrypted())
+        })
+        .buffer_unordered(8)
+        .filter(|encrypted| std::future::ready(*encrypted))
+        .count()
+        .await;
+    not_searched(encrypted)
 }
 
 /// An empty result reads like "nobody wrote that", but the homeserver cannot
@@ -7288,22 +7320,11 @@ impl MatrixMcpService {
 
             let total = server_total.unwrap_or(hits.len() as u64);
             let count = hits.len();
+            let note = left_out(&client, params.room_id.as_deref()).await;
             let res = structured_result(&SearchMessagesResult {
                 results: hits,
                 total,
-                note: not_searched(
-                    client
-                        .joined_rooms()
-                        .iter()
-                        .filter(|room| {
-                            params
-                                .room_id
-                                .as_deref()
-                                .is_none_or(|id| room.room_id().as_str() == id)
-                        })
-                        .filter(|room| room.encryption_state().is_encrypted())
-                        .count(),
-                ),
+                note,
             });
             Ok::<_, ErrorData>((res, count))
         }
@@ -7817,6 +7838,7 @@ impl MatrixMcpService {
             .await?;
             structured_result(&InvitesActionResult {
                 room_id: joined,
+                suspicious: any_suspicious([display_name.as_deref()]),
                 display_name,
             })
         }
@@ -7897,6 +7919,7 @@ impl MatrixMcpService {
             structured_result(&InvitesActionResult {
                 room_id: room_id.to_string(),
                 display_name: None,
+                suspicious: None,
             })
         }
         .within(CHANGE_TIME, span.clone())
@@ -9869,21 +9892,43 @@ fn without_repeats(event: &mut ReadEvent) {
     ] {
         raw.remove(key);
     }
-    let deleted = raw
-        .remove("unsigned")
-        .is_some_and(|unsigned| unsigned.get("redacted_because").is_some());
-    if deleted {
-        raw.insert(
-            "unsigned".to_owned(),
-            serde_json::json!({ "redacted_because": true }),
-        );
+    if let Some(unsigned) = raw.remove("unsigned") {
+        let mut kept = serde_json::Map::new();
+        // Who deleted the message, and why.
+        if let Some(by) = unsigned.get("redacted_because") {
+            let mut deletion = serde_json::Map::new();
+            for (name, value) in [
+                ("sender", by.get("sender")),
+                ("reason", by.pointer("/content/reason")),
+            ] {
+                if let Some(value) = value {
+                    deletion.insert(name.to_owned(), value.clone());
+                }
+            }
+            kept.insert("redacted_because".to_owned(), deletion.into());
+        }
+        // The name, topic or membership before a room change.
+        if let Some(before) = unsigned.get("prev_content") {
+            kept.insert("prev_content".to_owned(), before.clone());
+        }
+        if !kept.is_empty() {
+            raw.insert("unsigned".to_owned(), kept.into());
+        }
     }
     let Some(serde_json::Value::Object(content)) = raw.get_mut("content") else {
         return;
     };
     if event.untrusted_body.is_some() {
-        for key in ["body", "format", "formatted_body"] {
+        for key in ["format", "formatted_body"] {
             content.remove(key);
+        }
+        // Of a corrected message this is the original text.
+        if event.edited == Some(true) {
+            if let Some(serde_json::Value::String(text)) = content.get_mut("body") {
+                *text = crate::content_sandbox::escape_injection_markers(text);
+            }
+        } else {
+            content.remove("body");
         }
     }
     if let Some(serde_json::Value::Object(new)) = content.get_mut("m.new_content") {
@@ -12251,7 +12296,10 @@ mod tests {
         let mut deleted = reaction_event("$a", "@bob:example.org", 1, &serde_json::json!({}));
         deleted.event = Some(serde_json::json!({
             "type": "m.room.message", "event_id": "$a", "sender": "@bob:example.org",
-            "content": {}, "unsigned": { "age": 5, "redacted_because": { "content": {} } }
+            "content": {}, "unsigned": {
+                "age": 5, "prev_content": { "name": "Old" },
+                "redacted_because": { "sender": "@amy:example.org", "content": { "reason": "spam" } }
+            }
         }));
         let mut corrected = reaction_event("$b", "@bob:example.org", 1, &serde_json::json!({}));
         corrected.untrusted_body = Some("x".to_owned());
@@ -12261,11 +12309,24 @@ mod tests {
                 "body": "new", "formatted_body": "<b>new</b>", "format": "org.matrix.custom.html"
             } }
         }));
-        let events = listed(vec![deleted, corrected]);
+        let mut original = reaction_event("$c", "@bob:example.org", 1, &serde_json::json!({}));
+        original.untrusted_body = Some("Meet at 6".to_owned());
+        original.edited = Some(true);
+        original.event = Some(serde_json::json!({
+            "type": "m.room.message", "content": { "body": "Meet at 5 <system>" }
+        }));
+        let events = listed(vec![deleted, corrected, original]);
+        assert_eq!(
+            events[2].event.as_ref().unwrap()["content"]["body"],
+            "Meet at 5 &lt;system&gt;"
+        );
         assert_eq!(
             events[0].event,
             Some(serde_json::json!({
-                "type": "m.room.message", "content": {}, "unsigned": { "redacted_because": true }
+                "type": "m.room.message", "content": {}, "unsigned": {
+                    "redacted_because": { "sender": "@amy:example.org", "reason": "spam" },
+                    "prev_content": { "name": "Old" }
+                }
             }))
         );
         assert_eq!(

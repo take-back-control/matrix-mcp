@@ -24,7 +24,8 @@ function own(text, quoted) {
 function textOf(e) {
   if (typeof e.untrusted_body !== "string") return null;
   const text = e.untrusted_body.replace(/^<matrix:message [^>]*>\n/, "").replace(/\n<\/matrix:message>$/, "");
-  return e.suspicious ? text.replace(/&(lt|gt|#91|#93);/g, (_, name) => ({ lt: "<", gt: ">", "#91": "[", "#93": "]" })[name]) : text;
+  // Only what the server wrote differently; "&lt;b&gt;" in a message stays.
+  return text.replace(/&lt;\/?(?:matrix:message|channel)(?:&gt;)?|&lt;\/?(?:system|assistant|user)&gt;|&lt;\|im_(?:start|end)\|&gt;|&#91;\/?INST&#93;/gi, (mark) => mark.replace(/&(lt|gt|#91|#93);/g, (_, name) => ({ lt: "<", gt: ">", "#91": "[", "#93": "]" })[name]));
 }
 /** Turns raw events into messages: edits replace the text, reactions are counted. */
 function messages(events) {

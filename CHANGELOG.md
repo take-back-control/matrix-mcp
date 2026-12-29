@@ -41,6 +41,11 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
+- The chat view shows a message such as `ssh <user>@host` as written.
+- A search also counts encrypted rooms that the client does not know as such yet, and says when you are not in the room.
+- Message lists keep the original text of a corrected message, who deleted a message and why, and the old name, topic or membership of a room change.
+- `invites_accept` marks a suspicious room name.
+- **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
 - When a port is already in use, the error names the address and the setting.
 - A required setting that is set but empty stops the start, and `--check-config` names it.
 - `MATRIX_MCP_RESOURCE_URL` must not end in `/mcp`; the server says so. Before, the address became `/mcp/mcp`.
