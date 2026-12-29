@@ -7529,6 +7529,7 @@ impl MatrixMcpService {
                 edited: hit.edited,
                 sender: hit.sender.as_deref(),
                 at: hit.origin_server_ts,
+                readable: true,
             });
             let count = hits.len();
             let total = server_total.map_or(count as u64, |total| {
@@ -10108,13 +10109,16 @@ struct Shown<'a> {
     edited: Option<bool>,
     sender: Option<&'a str>,
     at: Option<u64>,
+    /// False without the key.
+    readable: bool,
 }
 
 /// Leaves out a correction when the message it corrects is there and shows
-/// the current text, or when there is a later one by the same sender.
+/// the current text, or when there is a later one by the same sender. The latest
+/// readable one stays beside a later one that this device has no key for.
 fn without_corrections<T>(list: Vec<T>, shown: impl for<'a> Fn(&'a T) -> Shown<'a>) -> Vec<T> {
     let mut current: HashSet<String> = HashSet::new();
-    let mut latest: HashMap<(String, String), (Option<u64>, String)> = HashMap::new();
+    let mut latest: HashMap<(String, String, bool), (Option<u64>, String)> = HashMap::new();
     for item in list.iter().map(&shown) {
         let Some(id) = item.id else { continue };
         if item.edited == Some(true) {
@@ -10124,6 +10128,7 @@ fn without_corrections<T>(list: Vec<T>, shown: impl for<'a> Fn(&'a T) -> Shown<'
             let by = (
                 replaces.to_owned(),
                 item.sender.unwrap_or_default().to_owned(),
+                item.readable,
             );
             let this = (item.at, id.to_owned());
             let kept = latest.entry(by).or_insert_with(|| this.clone());
@@ -10231,6 +10236,7 @@ fn listed(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
         edited: event.edited,
         sender: event.sender.as_deref(),
         at: event.origin_server_ts,
+        readable: event.status != "unable_to_decrypt",
     })
 }
 
@@ -10854,6 +10860,7 @@ mod tests {
                 edited: None,
                 sender: Some(item.2),
                 at: Some(item.3),
+                readable: item.3 != 9,
             }
         }
         let list = vec![
@@ -10867,6 +10874,17 @@ mod tests {
             .map(|item| item.0)
             .collect();
         assert_eq!(ids, ["$c2", "$fake", "$other"]);
+        // Sent at 9 is without a key here: the latest readable text stays beside it.
+        let list = vec![
+            ("$c1", "$a", "@alice", 1),
+            ("$c2", "$a", "@alice", 2),
+            ("$c3", "$a", "@alice", 9),
+        ];
+        let kept = super::without_corrections(list, shown);
+        assert_eq!(
+            kept.iter().map(|item| item.0).collect::<Vec<_>>(),
+            ["$c2", "$c3"]
+        );
     }
 
     #[test]

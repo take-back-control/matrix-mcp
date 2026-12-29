@@ -44,6 +44,8 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
+- The last readable correction stays in the list beside a later one that this device cannot read.
+- Notes to "AIs", and notes to an assistant about an invoice or a thread, are marked; headings about AI that handles calendars or content are not.
 - Lists and searches show only the latest of several corrections of a message, also when the message itself is not among the results.
 - More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
 - The hits of a search no longer wait for the count of encrypted rooms, and a suspicious reason of a deletion or old room name marks the entry.
