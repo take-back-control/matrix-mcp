@@ -305,14 +305,20 @@ first).
       "unread_notifications": 2,
       "unread_mentions": 1,
       "latest_event_id": "$abc:example.com",
+      "latest_event_type": "m.room.encrypted",
       "latest_sender": "@alice:example.com",
-      "latest_origin_server_ts": 1747267200000
+      "latest_origin_server_ts": 1747267200000,
+      "latest_unreadable": true
     }
   ],
   "total_unread_rooms": 3,
-  "total_unread_messages": 12
+  "total_unread_messages": 12,
+  "note": "In 1 room the newest message cannot be read here …"
 }
 ```
+
+`latest_*` is the newest message, sticker, poll or call. `latest_unreadable`
+appears when this device has no key for it, and `note` then says what to do.
 
 `unread_messages` and `total_unread_messages` are lower limits: there can be
 more unread messages, not fewer.
@@ -517,14 +523,16 @@ there.
       "sender": "@alice:example.com",
       "origin_server_ts": 1747267200000,
       "rank": 1.23,
-      "body": "Hello world",
-      "untrusted_body": "<matrix:message room=\"!abc:example.com\" sender=\"@alice:example.com\" id=\"$abc:example.com\" trust=\"external\">\nHello world\n</matrix:message>",
+      "untrusted_body": "<matrix:message trust=\"external\">\nHello world\n</matrix:message>",
       "suspicious": false
     }
   ],
   "total": 5
 }
 ```
+
+A corrected message comes once, with its new text and `"edited": true`. If only
+the correction was found, `replaces` has the id of the message it corrects.
 
 ---
 

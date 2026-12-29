@@ -2255,6 +2255,17 @@ async fn left_out(client: &matrix_sdk::Client, only: Option<&str>) -> Option<Str
         .iter()
         .filter(|room| room.encryption_state().is_encrypted())
         .count();
+    if !all && encrypted == 0 {
+        let which = if only.is_some() {
+            "this room is encrypted. If it is, its messages were"
+        } else {
+            "some rooms are encrypted. If they are, their messages were"
+        };
+        return Some(format!(
+            "The homeserver did not say whether {which} not searched. Page \
+             `read_recent_messages` to look there."
+        ));
+    }
     if !all {
         return Some(format!(
             "{encrypted} or more rooms are encrypted, and messages there were not searched; the \
@@ -2331,16 +2342,19 @@ fn as_newest(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> Optio
 }
 
 /// What the SDK keeps as the preview of `room`. It passes over messages it
-/// cannot decrypt, and stops at the user's own joining.
+/// cannot decrypt, stops at the user's own joining, and gives a correction for
+/// the message that was corrected.
 fn previewed(room: &matrix_sdk::Room) -> Newest {
     let latest = room.latest_event();
     let at = latest.timestamp().map(|ts| ts.get().into());
     if let matrix_sdk::latest_events::LatestEventValue::Remote(ref event) = latest {
-        // Only the time of something that is no message, to sort by.
-        return as_newest(event).unwrap_or_else(|| Newest {
-            at,
-            ..Newest::default()
-        });
+        return as_newest(event)
+            .or_else(|| corrected(event))
+            // Only the time of something that is no message, to sort by.
+            .unwrap_or_else(|| Newest {
+                at,
+                ..Newest::default()
+            });
     }
     Newest {
         at,
@@ -2349,17 +2363,45 @@ fn previewed(room: &matrix_sdk::Room) -> Newest {
     }
 }
 
-/// The newest message of `room` among the events received so far.
+/// The message that `event` corrects. Only its author can correct it.
+fn corrected(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> Option<Newest> {
+    let raw = event.raw().deserialize_as::<serde_json::Value>().ok()?;
+    let relation = raw.get("content")?.get("m.relates_to")?;
+    (relation.get("rel_type")? == "m.replace").then(|| Newest {
+        event_id: relation
+            .get("event_id")
+            .and_then(|id| id.as_str())
+            .map(str::to_owned),
+        event_type: raw
+            .get("type")
+            .and_then(|kind| kind.as_str())
+            .map(str::to_owned),
+        sender: raw
+            .get("sender")
+            .and_then(|id| id.as_str())
+            .map(str::to_owned),
+        at: raw
+            .get("origin_server_ts")
+            .and_then(serde_json::Value::as_u64),
+        unreadable: false,
+    })
+}
+
+/// The newest message of `room` among the events received so far, in the order
+/// of the homeserver: the time in a message is its sender's.
 async fn newest_message(client: &matrix_sdk::Client, room: &matrix_sdk::Room) -> Newest {
-    let preview = previewed(room);
     let received = async {
         let (cache, _handles) = client.event_cache()?.room(room.room_id()).await.ok()?;
+        if let Some(found) = cache.rfind_map_event_in_memory_by(as_newest).await.ok()? {
+            return Some(found);
+        }
+        // Only the last events are in memory after a start and every quarter of
+        // an hour. They can all be reactions, so look at the ones before.
+        cache.pagination().run_backwards_once(50).await.ok()?;
         cache.rfind_map_event_in_memory_by(as_newest).await.ok()?
     };
-    match received.await {
-        Some(message) if preview.event_type.is_none() || message.at >= preview.at => message,
-        _ => preview,
-    }
+    // Boxed: the SDK's paging makes a large future.
+    Box::pin(received).await.unwrap_or_else(|| previewed(room))
 }
 
 /// [`newest_message`] of each room, in the same order. A room that takes too
@@ -2973,8 +3015,8 @@ pub struct UnreadSummaryResult {
 pub struct MarkReadParams {
     /// Room id from `list_joined_rooms`.
     pub room_id: String,
-    /// Event id to mark as read. If omitted, the latest event in the
-    /// room (per the SDK's cached `latest_event`) is used.
+    /// Event id to mark as read. If omitted, the newest message in the
+    /// room is used, as in `get_unread_summary`.
     #[serde(default)]
     pub event_id: Option<String>,
 }
@@ -6001,12 +6043,19 @@ impl MatrixMcpService {
                     ErrorData::invalid_params(format!("invalid event_id {id}: {e}"), None)
                 })?
             } else {
-                room.latest_event().event_id().ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "room has no latest event to receipt; pass event_id explicitly",
-                        None,
-                    )
-                })?
+                // What the unread list calls the newest: the SDK's own preview
+                // passes over messages it cannot decrypt.
+                let newest = tokio::time::timeout(NEWEST_TIME, newest_message(&client, &room));
+                let newest = newest.await.unwrap_or_else(|_| previewed(&room)).event_id;
+                let newest = newest.and_then(|id| id.parse().ok());
+                newest
+                    .or_else(|| room.latest_event().event_id())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "room has no latest event to receipt; pass event_id explicitly",
+                            None,
+                        )
+                    })?
             };
             room.send_single_receipt(
                 matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType::Read,
@@ -10793,6 +10842,15 @@ mod tests {
         ] {
             assert_eq!(newest(kind, content), None, "{kind}");
         }
+        let correction = serde_json::json!({
+            "body": "* x",
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$first"},
+        });
+        let first = super::corrected(&event("m.room.message", correction)).unwrap();
+        assert_eq!(first.event_id.as_deref(), Some("$first"));
+        assert_eq!(first.sender.as_deref(), Some("@a:b.org"));
+        let reaction = serde_json::json!({"m.relates_to": {"rel_type": "m.annotation"}});
+        assert_eq!(super::corrected(&event("m.reaction", reaction)), None);
         assert_eq!(super::unreadable_note(0), None);
         assert!(
             super::unreadable_note(1)
