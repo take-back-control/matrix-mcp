@@ -2187,8 +2187,8 @@ pub struct SearchHit {
     /// current text, `body` the one that was found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edited: Option<bool>,
-    /// Heuristic flag: the body matched a prompt-injection signature.
-    /// `false` whenever `body` is `null`.
+    /// The message or the name of its room looks like an attempt to give
+    /// instructions.
     pub suspicious: bool,
 }
 
@@ -7306,14 +7306,14 @@ impl MatrixMcpService {
                     SearchHit {
                         event_id,
                         room_id: room_id_str,
-                        room_name,
                         sender,
                         origin_server_ts,
                         rank: sr.rank,
                         body,
                         untrusted_body,
                         edited,
-                        suspicious,
+                        suspicious: suspicious || any_suspicious([room_name.as_deref()]).is_some(),
+                        room_name,
                     }
                 })
                 .collect();
@@ -9892,6 +9892,8 @@ fn without_repeats(event: &mut ReadEvent) {
     ] {
         raw.remove(key);
     }
+    // Synapse writes the whole deletion here a second time.
+    raw.remove("redacted_because");
     if let Some(unsigned) = raw.remove("unsigned") {
         let mut kept = serde_json::Map::new();
         // Who deleted the message, and why.
@@ -12296,7 +12298,7 @@ mod tests {
         let mut deleted = reaction_event("$a", "@bob:example.org", 1, &serde_json::json!({}));
         deleted.event = Some(serde_json::json!({
             "type": "m.room.message", "event_id": "$a", "sender": "@bob:example.org",
-            "content": {}, "unsigned": {
+            "content": {}, "redacted_because": { "content": {} }, "unsigned": {
                 "age": 5, "prev_content": { "name": "Old" },
                 "redacted_because": { "sender": "@amy:example.org", "content": { "reason": "spam" } }
             }
