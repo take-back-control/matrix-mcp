@@ -7353,11 +7353,14 @@ impl MatrixMcpService {
                 })
                 .collect();
 
-            let total = server_total.unwrap_or(hits.len() as u64);
+            let found = hits.len();
             let hits = without_corrections(hits, |hit| {
                 (hit.event_id.as_deref(), hit.replaces.as_deref(), hit.edited)
             });
             let count = hits.len();
+            let total = server_total.map_or(count as u64, |total| {
+                total.saturating_sub((found - count) as u64)
+            });
             let note = left_out(&client, params.room_id.as_deref()).await;
             let res = structured_result(&SearchMessagesResult {
                 results: hits,
