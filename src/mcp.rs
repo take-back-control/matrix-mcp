@@ -1725,6 +1725,13 @@ async fn ignored_users(
     stored.map_or_else(
         || Ok(IgnoredUserListEventContent::default()),
         |raw| {
+            // An empty object, as some clients leave it.
+            if matches!(
+                raw.get_field::<serde_json::Value>("ignored_users"),
+                Ok(None)
+            ) {
+                return Ok(IgnoredUserListEventContent::default());
+            }
             raw.deserialize().map_err(|e| {
                 ErrorData::internal_error(format!("cannot read the ignored users: {e}"), None)
             })

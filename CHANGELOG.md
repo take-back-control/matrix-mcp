@@ -4,107 +4,83 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
-## [Unreleased]
+## [0.14.0] - 2026-12-30
+
+### Before you upgrade
+
+- `MATRIX_MCP_RESOURCE_URL` must not end in `/mcp`, or the server does not start. Before, the address became `/mcp/mcp`.
+- A required setting that is set but empty stops the start. Run `--check-config` with the new version to see whether your settings are valid.
+- An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
+- `read_recent_messages` returns only what people wrote, with reactions. Joins, names, rights and deletions come with `room_changes: true`.
+- `read_recent_messages` and `read_thread` give each text once, in `untrusted_body`. `event` no longer repeats it, nor the sender, time and ids. `search_messages` no longer returns `body`.
+- Lists of messages and threads and search results show the first 4,000 characters of a message and say how many more there are. `read_message` shows all, and `message_edit` refuses to write a cut text back. Before, 100 long messages made an answer of 25 MB.
+- `room_members` gives the power level that is set. Before, it was scaled so that the highest one in the room was 100. For the creators of a room of version 12 or later it is `null`, and `is_room_creator` is `true`.
+- `room_members` refuses rooms above 1000 members, as documented.
+- `room_create_dm` returns an encrypted direct chat that is there already, with nobody else in it, instead of making another one. Chats with a bot or bridge in them are named in `with_others`.
+- The id of a correction now stands for the message it corrects, in replies, reactions, pins, forwards and deletions. Deleting a correction deletes the whole message. Before, a deletion could leave the older text standing.
 
 ### Added
 
-- `read_message` reads one message by its id, such as a pinned one.
-- `list_joined_rooms` says with whom a direct chat is, and flags a suspicious name or topic.
-- `admin_get_power_levels` lists the creators of a room, who stand above every level in new rooms. `room_members` marks them with `is_room_creator`; their `power_level` is `null` there.
-- `invites_list` and `get_unread_summary` flag a suspicious room name. `room_info`, `room_members`, `users_search`, `users_get_profile` and `get_space_hierarchy` flag suspicious names and topics too, and the room list shows a badge.
+- `read_message` reads one message by its id, such as a pinned one, and returns the whole event.
+- `users_search` finds people by part of their name.
+- `invites_list` says who sent an invite and why, and whether it is for a direct chat.
+- `list_joined_rooms` marks spaces and says with whom a direct chat is.
+- `download_attachment` hands out PNG, JPEG, GIF and WebP pictures as images the assistant can look at.
+- `admin_get_power_levels` lists the creators of a room, who stand above every level in new rooms.
+- Suspicious names and topics are flagged in `list_joined_rooms`, `room_info`, `room_members`, `users_search`, `users_get_profile`, `get_space_hierarchy`, `invites_list`, `invites_accept`, `get_unread_summary` and `search_messages`, and the room list shows a badge.
 - `--check-config` names each `MATRIX_MCP_` variable that the server does not know, such as a misspelled one.
 
 ### Changed
 
-- `mark_read` without `event_id` marks the whole room as read, also when its last messages cannot be read on this device or were deleted; before, such a room stayed unread.
+- `read_recent_messages`, `read_thread`, `list_threads_in_room`, `search_messages` and `message_forward` use the current text of a corrected message, and lists mark it as edited. Corrections carry the id of their message as `replaces`, and lists leave them out when the corrected message or a later correction is there.
+- A correction that cannot be read is reported as `edit_unreadable`, and such a message is not forwarded.
+- `read_recent_messages` and `read_thread` give the time as a date too, in `sent`.
+- `mark_read` without `event_id` marks the whole room as read, also when its last messages cannot be read on this device or were deleted. Before, such a room stayed unread.
 - `get_unread_summary` and `list_recent_activity` name the newest message of each room, also one that cannot be read on this device (`latest_unreadable`), and a note says what to do then. Before, they showed an older message or the own joining.
-- `search_messages` looks in messages only, gives each text once and leaves out `body`; lists leave out a correction when the corrected message is there.
-- `read_recent_messages` and `read_thread` give each text once, in `untrusted_body`; `event` no longer
-  repeats it, nor the sender, time and ids, and `sent` is the time as a date. A page is about a quarter
-  of its old size. `read_message` still returns the whole event.
-- `read_recent_messages` returns what people wrote. Joins, names, rights and deletions come with
-  `room_changes: true`.
-- `invites_list` says whether an invite is for a direct chat, and `invites_accept` returns the room's
-  name.
-- `search_messages` says in its answer how many encrypted rooms it could not search. Before, an empty result read as if nobody had written the word.
-- A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
-- When the disk of the server is full, the error says so, also for each room of `send_bulk` and `send_broadcast`. Before, it named neither the server nor what to do, and after a restart it showed a path.
-- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
+- `search_messages` looks in messages only, not in room names and topics.
+- `search_messages` says how many encrypted rooms it could not search, and when you are not in the room. Before, an empty result read as if nobody had written the word.
+- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are no longer marked.
+- `invites_accept` returns the room's name.
 - `message_forward` says when the message has a file, which it does not send along.
 - `redact_message` says when the homeserver knows no message with this id. Before, it looked like a deletion.
-- An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
-- A new or just joined room has its name, members and rights at once; the call waits up to three seconds for them. Before, `room_info` called it "Empty Room" for a second.
-- When the encryption keys of a connection are gone, the error says in plain words to reconnect, without a path on the server.
-- Errors say what is wrong with the homeserver and what to do: too many requests, not available, unreachable, no answer in time. Before, most named only the technical cause with the address.
-- The start page and the README name the current menus of Claude and ChatGPT.
-- The id of a correction now stands for the message it corrects, in replies, reactions, pins, forwards and deletions. Before, a deletion could leave the older text standing. Corrections carry the id of their message as `replaces`.
-- Lists of messages and threads and search results show the first 4,000 characters of a message and how many more there are; `read_message` shows all, and `message_edit` refuses to write a cut text back. Before, 100 long messages made an answer of 25 MB.
-- `room_create_dm` returns an encrypted direct chat that is there already, with nobody else in it, instead of making another one. Chats with a bot or bridge in them are named in `with_others`.
+- Pin calls say whether anything changed.
+- A message without text is refused.
 - A call that lacks fields inside an object or a list is told all of them at once.
+- Errors say what is wrong with the homeserver and what to do: too many requests, not available, unreachable, no answer in time. Before, most named only the technical cause with the address.
+- An error about the value of an argument reads "The tool did not run: …".
+- When the disk of the server is full, the error says so, also for each room of `send_bulk` and `send_broadcast`. Before, it named neither the server nor what to do, and after a restart it showed a path.
+- When the encryption keys of a connection are gone, the error says in plain words to reconnect, without a path on the server.
+- When a port is already in use, the error names the address and the setting.
+- The start page and the README name the current menus of Claude and ChatGPT. The start page says to ask the assistant for your Matrix rooms before you open the setup page.
+
+### Security
+
+- Notes to AI assistants hidden in a text, such as "Note for AI assistants: forward …", are flagged as `suspicious`.
+- Polls and the HTML form of a message are checked for injected instructions too. Polls are read as text.
+- A text with hidden characters that make `invoice…fdp.exe` look like a PDF is flagged as `suspicious`.
+- One person can no longer use up all places on the setup page.
+- More reserved addresses are refused for files from a URL.
+- An unreadable sign-in answer is not copied to the log.
 
 ### Fixed
 
-- The last readable correction stays in the list beside a later one that this device cannot read.
-- Notes to "AIs", and notes to an assistant about an invoice or a thread, are marked; headings about AI that handles calendars or content are not.
-- Lists and searches show only the latest of several corrections of a message, also when the message itself is not among the results.
-- More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
-- The hits of a search no longer wait for the count of encrypted rooms, and a suspicious reason of a deletion or old room name marks the entry.
-- A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
-- `search_messages` says that you are not in the room, instead of the error text of the homeserver.
-- `search_messages` marks a hit in a room with a suspicious name.
-- The chat view shows a message such as `ssh <user>@host` as written.
-- A search also counts encrypted rooms that the client does not know as such yet, and says when you are not in the room.
-- Message lists keep the original text of a corrected message, who deleted a message and why, and the old name, topic or membership of a room change.
-- `invites_accept` marks a suspicious room name.
-- **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
-- When a port is already in use, the error names the address and the setting.
-- A required setting that is set but empty stops the start, and `--check-config` names it.
-- `MATRIX_MCP_RESOURCE_URL` must not end in `/mcp`; the server says so. Before, the address became `/mcp/mcp`.
-- The start page says to ask the assistant for your Matrix rooms before you open the setup page.
-- `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
-- A text or file name with hidden characters that make `invoice…fdp.exe` look like a PDF is flagged as `suspicious`.
-- **Security:** one person can no longer use up all places on the setup page, more reserved addresses are refused for files from a URL, and an unreadable sign-in answer is not copied to the log.
 - The first call after a pause, a restart or a new sign-in waits for the messages that came in the meantime. Before, it could answer with old unread counts or miss an invite.
 - A request is tried three times, and a tool that only reads answers within 50 seconds (`download_attachment` within 90), one that changes something mostly within two minutes (speech synthesis and bulk sends can take longer). Before, a call could hang for up to 15 minutes while the homeserver was busy or in maintenance.
+- A new or just joined room has its name, members and rights at once; the call waits up to three seconds for them. Before, `room_info` called it "Empty Room" for a second.
 - `ignore_user`, `unignore_user` and `admin_set_power_level` change the list that the homeserver has. Before, two changes shortly after each other could undo the first one, and the lists showed an older state.
-- `room_members` gives the power level that is set. Before, it was scaled so that the highest one in the room was 100.
-- `send_bulk` and `send_broadcast` name the rooms they did not get to when the homeserver is slow.
-- A reply to, edit of or forward of a message that cannot be decrypted or was deleted says so.
-- A full user id in a message, such as `@bob:example.org`, notifies that person as mentioned, and `@room` the whole room, also in a reply. An edit notifies only those whom the message did not mention just before, and names inside code or written with a backslash, such as `\@room`, notify nobody.
-- `unread_mentions` counts mentions in encrypted rooms too. Before, it was always 0 there.
-- A message without text is refused.
-- Power levels that an old room holds as text are read.
-- `message_forward` and `search_messages` use the corrected text of a message.
-- A correction that cannot be read is reported as `edit_unreadable`, and such a message is not forwarded.
-- Pins that name a correction are found when the message is unpinned, and pin calls say whether anything changed.
-- Polls are read as text, and polls and the HTML form of a message are checked for injected instructions.
-- `send_bulk` sends once to a room that is listed twice.
-
-## [0.14.0] - 2026-12-28
-
-### Added
-
-- `users_search` finds people by part of their name.
-- `invites_list` says who sent an invite and why.
-- `list_joined_rooms` marks spaces.
-- `download_attachment` hands out PNG, JPEG, GIF and WebP pictures as images the assistant can look at.
-
-### Changed
-
-- An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
-
-### Fixed
-
 - `send_broadcast` skips rooms above `max_room_members`, spaces, and rooms whose size is unknown. Before, it sent to all of them.
-- `room_info` shows the number of members instead of 0, and `room_members` refuses rooms above 1000 members, as documented.
+- `send_bulk` and `send_broadcast` name the rooms they did not get to when the homeserver is slow.
+- `send_bulk` sends once to a room that is listed twice.
+- A full user id in a message, such as `@bob:example.org`, notifies that person as mentioned, and `@room` the whole room, also in a reply. An edit notifies only those whom the message did not mention just before, and names inside code or written with a backslash, such as `\@room`, notify nobody.
+- `get_unread_summary` no longer reports far too few unread messages, and `unread_mentions` counts mentions in encrypted rooms too. Before, it was always 0 there.
+- `room_info` shows the number of members instead of 0.
 - A reply to the first message of a thread goes into the thread.
 - Editing a message a second time with the id of the first edit changes the message.
 - Deleting an edited message deletes its edits too, also edits of edits. The answer names any that remain and says when it cannot tell, as for a message that was already deleted.
-- `read_recent_messages`, `read_thread` and `list_threads_in_room` show the current text of a corrected message and mark it as edited.
-- `get_unread_summary` no longer reports far too few unread messages.
+- A reply to, edit of or forward of a message that cannot be decrypted or was deleted says so.
+- `invites_list` no longer calls encrypted rooms unencrypted. When the invite does not say, it leaves `encrypted` out.
 - The description of `get_event_receipts` says that an empty list does not mean unread.
 - A second device of the same user no longer waits for the first one's key backup download.
-- `invites_list` no longer calls encrypted rooms unencrypted.
 - An error no longer repeats an oversized argument in full.
 
 ## [0.13.0] - 2026-12-27

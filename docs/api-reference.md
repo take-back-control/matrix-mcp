@@ -93,6 +93,7 @@ next call. Repeat until `end_token` is `null` or the desired point is reached.
 | `from` | string | `null` | Opaque pagination token. Use the previous response's `end_token` to keep paging. |
 | `to` | string | `null` | Optional stop token for bounded reads. Usually omitted. |
 | `direction` | string | `"backward"` | `"backward"` for newer-to-older pages, `"forward"` for older-to-newer pages from a token. |
+| `room_changes` | boolean | `false` | Also return changes of the room: joins and leaves, name, topic, rights, deletions. |
 
 **Returns:**
 ```json
@@ -102,12 +103,13 @@ next call. Repeat until `end_token` is `null` or the desired point is reached.
       "event_id": "$abc123:example.com",
       "sender": "@alice:example.com",
       "origin_server_ts": 1747267200000,
+      "sent": "2025-05-15T00:00:00Z",
       "status": "decrypted",
-      "event": { "type": "m.room.message", "content": { "body": "Hello" } },
+      "event": { "type": "m.room.message", "content": { "msgtype": "m.text" } },
       "in_reply_to": null,
       "is_thread_root": false,
       "thread_event_count": null,
-      "untrusted_body": "<matrix:message room=\"!abc:example.com\" sender=\"@alice:example.com\" id=\"$abc123:example.com\" trust=\"external\">\nHello\n</matrix:message>",
+      "untrusted_body": "<matrix:message trust=\"external\">\nHello\n</matrix:message>",
       "suspicious": false
     }
   ],
