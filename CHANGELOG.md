@@ -16,6 +16,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- `get_unread_summary` and `list_recent_activity` name the newest message of each room, also one that cannot be read on this device (`latest_unreadable`), and a note says what to do then. Before, they showed an older message or the own joining.
 - `search_messages` looks in messages only, gives each text once and leaves out `body`; lists leave out a correction when the corrected message is there.
 - `read_recent_messages` and `read_thread` give each text once, in `untrusted_body`; `event` no longer
   repeats it, nor the sender, time and ids, and `sent` is the time as a date. A page is about a quarter

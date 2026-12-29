@@ -90,7 +90,7 @@ async function openRoom(room) {
 const unreadIn = (room) => Math.max(room.unread_messages || 0, room.unread_notifications || 0);
 function roomRow(room) {
   const name = room.display_name || room.room_id, unread = unreadIn(room);
-  const about = room.latest_sender ? room.latest_sender + " wrote last" : room.topic;
+  const about = room.latest_sender ? room.latest_sender + " wrote last" + (room.latest_unreadable ? ", cannot be read here" : "") : room.topic;
   return h("button", { class: "r", disabled: !host.canCallTools, "data-key": room.room_id, onclick: () => openRoom(room) }, h("span", { class: "av", "aria-hidden": "true" }, initial(name)),
     h("span", { class: "n" }, h("b", {}, name), room.suspicious && h("span", { class: "warn small" }, "Suspicious text"), about && h("small", {}, flat(about))),
     h("span", { class: "end" }, short(room.latest_origin_server_ts), unread > 0 && h("div", {}, h("span", { class: "count", "aria-label": `${unread} unread` }, unread > 999 ? "999+" : String(unread)))));

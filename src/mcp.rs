@@ -2278,6 +2278,131 @@ fn not_searched(encrypted_rooms: usize) -> Option<String> {
     ))
 }
 
+/// How long [`newest_messages`] waits for the rooms, and how many it asks at once.
+const NEWEST_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+const NEWEST_AT_ONCE: usize = 16;
+
+/// The envelope of the newest message in a room.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Newest {
+    event_id: Option<String>,
+    event_type: Option<String>,
+    sender: Option<String>,
+    at: Option<u64>,
+    /// This device has no key for it.
+    unreadable: bool,
+}
+
+/// `event` as the newest message of its room, or `None` if it is something
+/// else: a member event, a reaction, a correction, a deleted message.
+fn as_newest(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> Option<Newest> {
+    let raw = event.raw().deserialize_as::<serde_json::Value>().ok()?;
+    let text = |key: &str| raw.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    let event_type = text("type")?;
+    let content = raw.get("content")?.as_object()?;
+    let known = matches!(
+        event_type.as_str(),
+        "m.room.message"
+            | "m.room.encrypted"
+            | "m.sticker"
+            | "m.poll.start"
+            | "org.matrix.msc3381.poll.start"
+            | "m.call.invite"
+            | "m.rtc.notification"
+            | "org.matrix.msc4075.rtc.notification"
+    );
+    let correction = content
+        .get("m.relates_to")
+        .and_then(|relation| relation.get("rel_type"))
+        .and_then(|kind| kind.as_str())
+        .is_some_and(|kind| matches!(kind, "m.replace" | "m.annotation" | "m.reference"));
+    let verification = content
+        .get("msgtype")
+        .is_some_and(|kind| kind == "m.key.verification.request");
+    (known && !content.is_empty() && !correction && !verification).then(|| Newest {
+        event_id: text("event_id"),
+        sender: text("sender"),
+        at: raw
+            .get("origin_server_ts")
+            .and_then(serde_json::Value::as_u64),
+        unreadable: event_type == "m.room.encrypted",
+        event_type: Some(event_type),
+    })
+}
+
+/// What the SDK keeps as the preview of `room`. It passes over messages it
+/// cannot decrypt, and stops at the user's own joining.
+fn previewed(room: &matrix_sdk::Room) -> Newest {
+    let latest = room.latest_event();
+    let at = latest.timestamp().map(|ts| ts.get().into());
+    if let matrix_sdk::latest_events::LatestEventValue::Remote(ref event) = latest {
+        // Only the time of something that is no message, to sort by.
+        return as_newest(event).unwrap_or_else(|| Newest {
+            at,
+            ..Newest::default()
+        });
+    }
+    Newest {
+        at,
+        event_id: latest.event_id().map(|id| id.to_string()),
+        ..Newest::default()
+    }
+}
+
+/// The newest message of `room` among the events received so far.
+async fn newest_message(client: &matrix_sdk::Client, room: &matrix_sdk::Room) -> Newest {
+    let preview = previewed(room);
+    let received = async {
+        let (cache, _handles) = client.event_cache()?.room(room.room_id()).await.ok()?;
+        cache.rfind_map_event_in_memory_by(as_newest).await.ok()?
+    };
+    match received.await {
+        Some(message) if preview.event_type.is_none() || message.at >= preview.at => message,
+        _ => preview,
+    }
+}
+
+/// [`newest_message`] of each room, in the same order. A room that takes too
+/// long keeps the SDK's preview.
+async fn newest_messages(client: &matrix_sdk::Client, rooms: &[matrix_sdk::Room]) -> Vec<Newest> {
+    use futures::StreamExt as _;
+    let mut newest: Vec<Newest> = rooms.iter().map(previewed).collect();
+    // Owned rooms: a borrowed one makes the tool's future not `Send`.
+    let mut asked = futures::stream::iter(rooms.iter().cloned().enumerate())
+        .map(|(at, room)| {
+            let client = client.clone();
+            async move { (at, newest_message(&client, &room).await) }
+        })
+        .buffer_unordered(NEWEST_AT_ONCE);
+    let deadline = tokio::time::sleep(NEWEST_TIME);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            () = &mut deadline => break,
+            next = asked.next() => match next {
+                Some((at, message)) => newest[at] = message,
+                None => break,
+            },
+        }
+    }
+    drop(asked);
+    newest
+}
+
+/// Says that the newest message of some rooms cannot be read here, and what to do.
+fn unreadable_note(rooms: usize) -> Option<String> {
+    let start = match rooms {
+        0 => return None,
+        1 => "In 1 room the newest message".to_owned(),
+        many => format!("In {many} rooms the newest message"),
+    };
+    Some(format!(
+        "{start} cannot be read here (`latest_unreadable`): this device has no key for it. \
+         `verify_status` says whether the user must verify this device; `request_room_keys` \
+         looks for the keys of one room in the backup."
+    ))
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct UnreadRoomSummary {
     pub room_id: String,
@@ -2290,10 +2415,8 @@ pub struct UnreadRoomSummary {
     pub unread_notifications: u64,
     /// Count of unread events that mention the caller specifically.
     pub unread_mentions: u64,
-    /// Event id of the latest event the SDK considers "interesting"
-    /// for a room preview (`m.room.message`, sticker, poll start,
-    /// call invite/notify, knock state). May be `null` if the room
-    /// has no such event cached.
+    /// Event id of the newest message, sticker, poll or call. Missing if
+    /// none was received yet.
     pub latest_event_id: Option<String>,
     /// Matrix event type of `latest_event_id` (e.g. `m.room.message`,
     /// `m.sticker`, `m.room.encrypted`, `m.poll.start`,
@@ -2306,6 +2429,9 @@ pub struct UnreadRoomSummary {
     /// `origin_server_ts` (ms since epoch) of the latest event. Used
     /// to sort the response by recency.
     pub latest_origin_server_ts: Option<u64>,
+    /// `true` if this device has no key to read the newest message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub latest_unreadable: bool,
     /// `true` if the name matched a prompt-injection signature.
     pub suspicious: Option<bool>,
 }
@@ -2319,15 +2445,14 @@ pub struct RecentActivityRoom {
     pub room_id: String,
     pub display_name: Option<String>,
     pub encrypted: bool,
-    /// Latest "interesting" event id per the SDK's `LatestEvents`
-    /// subsystem. `null` for rooms with no cached activity.
+    /// Event id of the newest message, sticker, poll or call. Missing if
+    /// none was received yet.
     pub latest_event_id: Option<String>,
     /// Matrix event type of `latest_event_id` (e.g. `m.room.message`,
     /// `m.sticker`, `m.room.encrypted`, `m.poll.start`,
-    /// `m.call.invite`). `null` when no latest event is cached. The
-    /// SDK's preview filter already excludes joins / avatar changes
-    /// / reactions / redactions, so this is one of a small set of
-    /// "preview-worthy" types — useful for distinguishing real chat
+    /// `m.call.invite`). `null` when no latest event is cached. Joins,
+    /// avatar changes, reactions and corrections are passed over, so
+    /// this is useful for distinguishing real chat
     /// (`m.room.message`, `m.sticker`) from non-chat signals
     /// (`m.call.*`, `m.poll.*`) when the caller wants the former.
     pub latest_event_type: Option<String>,
@@ -2336,6 +2461,9 @@ pub struct RecentActivityRoom {
     /// `origin_server_ts` (ms since epoch) of the latest event.
     /// Response is sorted by this field, newest first.
     pub latest_origin_server_ts: Option<u64>,
+    /// `true` if this device has no key to read the newest message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub latest_unreadable: bool,
     /// Server-side unread-notification count (`notification_count`
     /// from `/sync`). Surfaced for ergonomics so the caller can mix
     /// activity sort with unread filter without a second tool call.
@@ -2836,6 +2964,9 @@ pub struct UnreadSummaryResult {
     pub total_unread_rooms: usize,
     /// Sum of `unread_messages` across all rooms: at least this many.
     pub total_unread_messages: u64,
+    /// Set if messages cannot be read on this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4809,6 +4940,8 @@ impl MatrixMcpService {
     /// conversations" vs ambient noise.
     #[tool(
         description = "Summarise rooms with unread messages, sorted by latest activity. \
+                       latest_* is the newest message; latest_unreadable means this device \
+                       has no key for it. \
                        Pass message_events_only=true to drop rooms whose latest event is a \
                        call invite or poll lifecycle rather than a real message.",
         annotations(
@@ -4831,10 +4964,12 @@ impl MatrixMcpService {
         let (mut result, room_count) = async {
             self.rate_limit_check(&ctx, Category::Read)?;
             let client = self.client_for(&ctx).await?;
-            let mut rooms: Vec<UnreadRoomSummary> = client
-                .joined_rooms()
+            let joined = client.joined_rooms();
+            let newest = newest_messages(&client, &joined).await;
+            let mut rooms: Vec<UnreadRoomSummary> = joined
                 .iter()
-                .filter_map(|room| {
+                .zip(newest)
+                .filter_map(|(room, latest)| {
                     // matrix-rust-sdk (0.17, unchanged in 0.19) exposes two parallel sets of
                     // unread counters with very different semantics:
                     //
@@ -4866,30 +5001,8 @@ impl MatrixMcpService {
                     if unread_notifications == 0 && unread_mentions == 0 && unread_messages == 0 {
                         return None;
                     }
-                    // `latest_event()` returns `LatestEventValue` (an
-                    // enum, not Option). `event_id()`, `timestamp()`,
-                    // and the parsed sender/type come out of the
-                    // matching `Remote(TimelineEvent)` variant.
-                    let latest = room.latest_event();
-                    let latest_event_id = latest.event_id().map(|id| id.to_string());
-                    let latest_origin_server_ts = latest.timestamp().map(|ts| ts.get().into());
-                    let (latest_sender, latest_event_type) =
-                        if let matrix_sdk::latest_events::LatestEventValue::Remote(ref ev) = latest
-                        {
-                            ev.raw().deserialize_as::<serde_json::Value>().ok().map_or(
-                                (None, None),
-                                |v| {
-                                    (
-                                        v.get("sender").and_then(|s| s.as_str()).map(str::to_owned),
-                                        v.get("type").and_then(|s| s.as_str()).map(str::to_owned),
-                                    )
-                                },
-                            )
-                        } else {
-                            (None, None)
-                        };
                     if params.message_events_only
-                        && !is_chat_message_type(latest_event_type.as_deref())
+                        && !is_chat_message_type(latest.event_type.as_deref())
                     {
                         return None;
                     }
@@ -4902,10 +5015,11 @@ impl MatrixMcpService {
                         unread_messages,
                         unread_notifications,
                         unread_mentions,
-                        latest_event_id,
-                        latest_event_type,
-                        latest_sender,
-                        latest_origin_server_ts,
+                        latest_event_id: latest.event_id,
+                        latest_event_type: latest.event_type,
+                        latest_sender: latest.sender,
+                        latest_origin_server_ts: latest.at,
+                        latest_unreadable: latest.unreadable,
                     })
                 })
                 .collect();
@@ -4914,12 +5028,14 @@ impl MatrixMcpService {
                     .unwrap_or(0)
                     .cmp(&a.latest_origin_server_ts.unwrap_or(0))
             });
+            let note = unreadable_note(rooms.iter().filter(|r| r.latest_unreadable).count());
             let total_unread_rooms = rooms.len();
             let total_unread_messages: u64 = rooms.iter().map(|r| r.unread_messages).sum();
             let res = structured_result(&UnreadSummaryResult {
                 rooms,
                 total_unread_rooms,
                 total_unread_messages,
+                note,
             });
             Ok::<_, ErrorData>((res, total_unread_rooms))
         }
@@ -4952,7 +5068,7 @@ impl MatrixMcpService {
                        regardless of unread state. Supports an optional `since_unix_ms` \
                        filter (e.g. \"last 7 days\") and `encrypted_only`. Each entry \
                        carries the same envelope metadata as `get_unread_summary` — \
-                       latest_event_id, latest_sender, latest_origin_server_ts — plus \
+                       latest_event_id, latest_sender, latest_origin_server_ts, latest_unreadable — plus \
                        unread counts for ergonomics. Use this when the caller asks \
                        \"what's been active recently?\" or \"which rooms have I forgotten \
                        to follow up in?\".",
@@ -4979,41 +5095,21 @@ impl MatrixMcpService {
             let limit = params.limit.min(MAX_RECENT_ACTIVITY_LIMIT) as usize;
             let joined = client.joined_rooms();
             let total_joined_rooms = joined.len();
+            let newest = newest_messages(&client, &joined).await;
             let mut rooms: Vec<RecentActivityRoom> = joined
                 .iter()
-                .filter_map(|room| {
+                .zip(newest)
+                .filter_map(|(room, latest)| {
                     if params.encrypted_only && !room.encryption_state().is_encrypted() {
                         return None;
                     }
-                    let latest = room.latest_event();
-                    let latest_event_id = latest.event_id().map(|id| id.to_string());
-                    let latest_origin_server_ts: Option<u64> =
-                        latest.timestamp().map(|ts| ts.get().into());
                     if let Some(since) = params.since_unix_ms
-                        && latest_origin_server_ts.unwrap_or(0) <= since
+                        && latest.at.unwrap_or(0) <= since
                     {
                         return None;
                     }
-                    // Same parse pattern as `get_unread_summary`. Both
-                    // sender and event type come out of the
-                    // `LatestEventValue::Remote(TimelineEvent)` raw JSON.
-                    let (latest_sender, latest_event_type) =
-                        if let matrix_sdk::latest_events::LatestEventValue::Remote(ref ev) = latest
-                        {
-                            ev.raw().deserialize_as::<serde_json::Value>().ok().map_or(
-                                (None, None),
-                                |v| {
-                                    (
-                                        v.get("sender").and_then(|s| s.as_str()).map(str::to_owned),
-                                        v.get("type").and_then(|s| s.as_str()).map(str::to_owned),
-                                    )
-                                },
-                            )
-                        } else {
-                            (None, None)
-                        };
                     if params.message_events_only
-                        && !is_chat_message_type(latest_event_type.as_deref())
+                        && !is_chat_message_type(latest.event_type.as_deref())
                     {
                         return None;
                     }
@@ -5022,10 +5118,11 @@ impl MatrixMcpService {
                         room_id: room.room_id().to_string(),
                         display_name: room.cached_display_name().map(|n| n.to_string()),
                         encrypted: room.encryption_state().is_encrypted(),
-                        latest_event_id,
-                        latest_event_type,
-                        latest_sender,
-                        latest_origin_server_ts,
+                        latest_event_id: latest.event_id,
+                        latest_event_type: latest.event_type,
+                        latest_sender: latest.sender,
+                        latest_origin_server_ts: latest.at,
+                        latest_unreadable: latest.unreadable,
                         unread_notifications: server.notification_count,
                         unread_mentions: room.num_unread_mentions().max(server.highlight_count),
                     })
@@ -10639,6 +10736,75 @@ fn resolve_room(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The unread list showed the user's own joining as the newest event of an
+    /// encrypted room, and the last readable text although newer ones came.
+    #[test]
+    fn the_newest_message_passes_over_everything_that_is_none() {
+        let event = |kind: &str, content: serde_json::Value| {
+            matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
+                matrix_sdk::ruma::serde::Raw::new(&serde_json::json!({
+                    "type": kind, "content": content, "event_id": "$e", "sender": "@a:b.org",
+                    "origin_server_ts": 7,
+                }))
+                .unwrap()
+                .cast_unchecked(),
+            )
+        };
+        let newest = |kind: &str, content| super::as_newest(&event(kind, content));
+        let text = newest(
+            "m.room.message",
+            serde_json::json!({"msgtype": "m.text", "body": "x"}),
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            super::Newest {
+                event_id: Some("$e".into()),
+                event_type: Some("m.room.message".into()),
+                sender: Some("@a:b.org".into()),
+                at: Some(7),
+                unreadable: false,
+            }
+        );
+        let locked = serde_json::json!({"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x"});
+        assert!(
+            newest("m.room.encrypted", locked.clone())
+                .unwrap()
+                .unreadable
+        );
+        let thread = serde_json::json!({"body": "x", "m.relates_to": {"rel_type": "m.thread"}});
+        assert!(newest("m.room.message", thread).is_some());
+        let mut correction = locked;
+        correction["m.relates_to"] = serde_json::json!({"rel_type": "m.replace"});
+        for (kind, content) in [
+            ("m.room.member", serde_json::json!({"membership": "join"})),
+            (
+                "m.reaction",
+                serde_json::json!({"m.relates_to": {"rel_type": "m.annotation"}}),
+            ),
+            ("m.room.redaction", serde_json::json!({"redacts": "$x"})),
+            ("m.room.message", serde_json::json!({})),
+            (
+                "m.room.message",
+                serde_json::json!({"msgtype": "m.key.verification.request"}),
+            ),
+            ("m.room.encrypted", correction),
+        ] {
+            assert_eq!(newest(kind, content), None, "{kind}");
+        }
+        assert_eq!(super::unreadable_note(0), None);
+        assert!(
+            super::unreadable_note(1)
+                .unwrap()
+                .starts_with("In 1 room the")
+        );
+        assert!(
+            super::unreadable_note(2)
+                .unwrap()
+                .starts_with("In 2 rooms the")
+        );
+    }
 
     #[test]
     fn a_search_says_how_many_rooms_it_left_out() {
