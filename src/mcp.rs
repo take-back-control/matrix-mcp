@@ -2404,6 +2404,16 @@ async fn newest_message(client: &matrix_sdk::Client, room: &matrix_sdk::Room) ->
     Box::pin(received).await.unwrap_or_else(|| previewed(room))
 }
 
+/// The last event received in `room`, whatever it is.
+async fn last_event(
+    client: &matrix_sdk::Client,
+    room: &matrix_sdk::Room,
+) -> Option<matrix_sdk::ruma::OwnedEventId> {
+    let (cache, _handles) = client.event_cache()?.room(room.room_id()).await.ok()?;
+    let last = cache.rfind_map_event_in_memory_by(|event| Some(event.event_id()?.to_owned()));
+    last.await.ok()?
+}
+
 /// [`newest_message`] of each room, in the same order. A room that takes too
 /// long keeps the SDK's preview.
 async fn newest_messages(client: &matrix_sdk::Client, rooms: &[matrix_sdk::Room]) -> Vec<Newest> {
@@ -3015,8 +3025,8 @@ pub struct UnreadSummaryResult {
 pub struct MarkReadParams {
     /// Room id from `list_joined_rooms`.
     pub room_id: String,
-    /// Event id to mark as read. If omitted, the newest message in the
-    /// room is used, as in `get_unread_summary`.
+    /// Event id to mark as read. If omitted, the whole room is
+    /// marked as read, up to its last event.
     #[serde(default)]
     pub event_id: Option<String>,
 }
@@ -6043,13 +6053,11 @@ impl MatrixMcpService {
                     ErrorData::invalid_params(format!("invalid event_id {id}: {e}"), None)
                 })?
             } else {
-                // What the unread list calls the newest: the SDK's own preview
-                // passes over messages it cannot decrypt.
-                let newest = tokio::time::timeout(NEWEST_TIME, newest_message(&client, &room));
-                let newest = newest.await.unwrap_or_else(|_| previewed(&room)).event_id;
-                let newest = newest.and_then(|id| id.parse().ok());
-                newest
-                    .or_else(|| room.latest_event().event_id())
+                // The last event of any kind: the SDK's own preview passes over
+                // messages it cannot decrypt, and deleted ones count as unread.
+                let last = tokio::time::timeout(NEWEST_TIME, Box::pin(last_event(&client, &room)));
+                let last = last.await.ok().flatten();
+                last.or_else(|| room.latest_event().event_id())
                     .ok_or_else(|| {
                         ErrorData::invalid_params(
                             "room has no latest event to receipt; pass event_id explicitly",
