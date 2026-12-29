@@ -11,10 +11,12 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 - `read_message` reads one message by its id, such as a pinned one.
 - `list_joined_rooms` says with whom a direct chat is, and flags a suspicious name or topic.
 - `admin_get_power_levels` lists the creators of a room, who stand above every level in new rooms. `room_members` marks them with `is_room_creator`; their `power_level` is `null` there.
+- `invites_list` flags a suspicious room name. `room_info`, `room_members`, `users_search`, `users_get_profile` and `get_space_hierarchy` flag suspicious names and topics too, and the room list shows a badge.
+- `--check-config` names each `MATRIX_MCP_` variable that the server does not know, such as a misspelled one.
 
 ### Changed
 
-- When the disk of the server is full, the error says so. Before, it named neither the server nor what to do, and after a restart it showed a path.
+- When the disk of the server is full, the error says so, also for each room of `send_bulk` and `send_broadcast`. Before, it named neither the server nor what to do, and after a restart it showed a path.
 - `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
 - `message_forward` says when the message has a file, which it does not send along.
 - `redact_message` says when the homeserver knows no message with this id. Before, it looked like a deletion.
@@ -30,6 +32,11 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
+- When a port is already in use, the error names the address and the setting.
+- A required setting that is set but empty stops the start, and `--check-config` names it.
+- `MATRIX_MCP_RESOURCE_URL` must not end in `/mcp`; the server says so. Before, the address became `/mcp/mcp`.
+- The start page says to ask the assistant for your Matrix rooms before you open the setup page.
+- `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
 - A text or file name with hidden characters that make `invoice…fdp.exe` look like a PDF is flagged as `suspicious`.
 - **Security:** one person can no longer use up all places on the setup page, more reserved addresses are refused for files from a URL, and an unreadable sign-in answer is not copied to the log.
 - The first call after a pause, a restart or a new sign-in waits for the messages that came in the meantime. Before, it could answer with old unread counts or miss an invite.

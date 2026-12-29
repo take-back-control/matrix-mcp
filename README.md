@@ -18,7 +18,7 @@ stores:
 
 | Mount | For |
 |---|---|
-| `/mcp` | Any MCP client. All 64 tools below. |
+| `/mcp` | Any MCP client. All tools below. |
 | `/channel` | A running [Claude Code](https://code.claude.com) session that should react to Matrix messages while nobody is watching. Pushes inbound messages and offers an eight-tool subset. See [`docs/channel.md`](docs/channel.md). |
 
 ## What it can do
@@ -111,6 +111,8 @@ docker run --rm --platform linux/amd64 -p 3000:3000 --env-file .env \
 
 The image is built for `linux/amd64` only. On an ARM host build it yourself first:
 `docker build -t matrix-mcp https://github.com/take-back-control/matrix-mcp.git`.
+Then use the command above without `--platform linux/amd64` and with `matrix-mcp`
+as the image name.
 
 [`.env.example`](.env.example) lists every variable; copy it to `.env` and fill it in first.
 
@@ -171,7 +173,7 @@ not written to disk. See [`docs/multi-user.md`](docs/multi-user.md) and
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `MATRIX_MCP_RESOURCE_URL` | yes | — | Public URL of this server, no trailing slash. Also the allowed `Host` and the default allowed `Origin`. |
+| `MATRIX_MCP_RESOURCE_URL` | yes | — | Public URL of this server, without `/mcp` and without a trailing slash. Also the allowed `Host` and the default allowed `Origin`. |
 | `MATRIX_MCP_AUTHORIZATION_SERVER` | yes | — | MAS issuer, copied byte for byte from the `issuer` field of its metadata, usually with a trailing slash: `https://mas.example.com/`. Clients refuse the metadata when the two differ. |
 | `MATRIX_MCP_HOMESERVER_URL` | yes | — | Homeserver client API URL, e.g. `https://matrix.example.com`. |
 | `MATRIX_MCP_SERVER_NAME` | yes | — | Matrix server name, e.g. `example.com`. |

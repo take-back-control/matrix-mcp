@@ -118,18 +118,22 @@ pub async fn to_the_end<T: Send + 'static>(
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
 }
 
-/// A failed call to the homeserver. `what` is kept for the rarer causes.
+/// A failed call of the SDK. `what` is kept for the rarer causes.
 pub fn failed(what: &str, error: impl Into<matrix_sdk::Error>) -> ErrorData {
     let error = error.into();
-    let reason = match &error {
-        matrix_sdk::Error::Http(http) => reason(http),
-        _ => None,
-    };
-    ErrorData::internal_error(reason.unwrap_or_else(|| format!("{what}: {error}")), None)
+    let other = || format!("{what}: {error}");
+    match &error {
+        // A full disk that the homeserver reports is its own.
+        matrix_sdk::Error::Http(http) => {
+            ErrorData::internal_error(reason(http).unwrap_or_else(other), None)
+        }
+        _ => full_disk(ErrorData::internal_error(other(), None)),
+    }
 }
 
 /// The store of this server is on a disk without space. The texts of `SQLite`
-/// and the system do not say whose disk it is, and some name its path.
+/// and the system do not say whose disk it is, and some name its path. Only for
+/// errors of the store: a caller or another server can write the same words.
 pub fn full_disk(mut error: ErrorData) -> ErrorData {
     if ["database or disk is full", "No space left on device"]
         .iter()
@@ -192,6 +196,9 @@ mod tests {
         assert!(!error.message.contains("/data"));
         let other = full_disk(ErrorData::internal_error("room.send: refused", None));
         assert_eq!(other.message, "room.send: refused");
+        let sending = std::io::Error::other("database or disk is full");
+        let error = failed("room.send", matrix_sdk::Error::Io(sending));
+        assert!(error.message.contains("server is full"), "{error}");
     }
 
     #[test]
@@ -250,6 +257,11 @@ mod tests {
                 401,
                 r#"{"errcode":"M_UNKNOWN_TOKEN","error":"no"}"#,
                 "M_UNKNOWN_TOKEN",
+            ),
+            (
+                403,
+                r#"{"errcode":"M_UNKNOWN","error":"No space left on device"}"#,
+                "No space left on device",
             ),
         ] {
             let server = MockServer::start().await;

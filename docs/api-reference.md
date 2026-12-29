@@ -55,6 +55,9 @@ List Matrix rooms the authenticated user has joined.
 ```
 
 A space also has `"is_space": true`. Its rooms are in `get_space_hierarchy`.
+`"suspicious": true` marks a name or topic that looks like a prompt injection, also in
+`room_info`, `room_members`, `users_search`, `users_get_profile`, `invites_list` and
+`get_space_hierarchy`.
 
 ---
 

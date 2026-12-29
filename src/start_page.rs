@@ -31,7 +31,7 @@ const CONNECT: &[(&str, &str)] = &[
     ),
     (
         "Encrypted rooms",
-        "Connect first, then open <a href=\"/setup\">the setup page</a> once.",
+        "Connect, ask your assistant to list your Matrix rooms, then open <a href=\"/setup\">the setup page</a> once.",
     ),
 ];
 const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");

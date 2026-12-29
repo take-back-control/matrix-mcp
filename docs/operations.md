@@ -176,8 +176,9 @@ user sessions continue after rotation.
    ```
 5. Restart the pod to pick up the new secret from env.
 6. Verify: `curl -i https://matrix-mcp.example.com/health` should return
-   200. If MCP calls start returning 401 immediately after restart, the
-   MAS-side secret wasn't updated – double-check step 3.
+   200. If MCP calls return 500 with `introspection upstream error` and the log
+   says `MAS introspection endpoint returned non-2xx: 401`, the secret in MAS
+   and the one here differ – double-check step 3.
 
 ---
 

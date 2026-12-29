@@ -134,6 +134,78 @@ pub const DEFAULT_UPLOAD_MAX_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 /// the caller then chooses the recorded address.
 const DEFAULT_TRUSTED_PROXY_HOPS: usize = 1;
 
+const ENV_PREFIX: &str = "MATRIX_MCP_";
+/// Every setting with that prefix. A new one goes here too, or
+/// `--check-config` calls it unknown.
+const KNOWN_ENV: &[&str] = &[
+    ENV_RESOURCE_URL,
+    ENV_AUTH_SERVER_URL,
+    ENV_BIND_ADDR,
+    ENV_METRICS_BIND_ADDR,
+    ENV_INTROSPECTION_CLIENT_ID,
+    ENV_INTROSPECTION_CLIENT_SECRET,
+    ENV_HOMESERVER_URL,
+    ENV_SERVER_NAME,
+    ENV_STORE_DIR,
+    ENV_STORE_PEPPER,
+    ENV_RATE_LIMIT_READS,
+    ENV_RATE_LIMIT_WRITES,
+    ENV_MAX_INITIALIZES,
+    ENV_INITIALIZE_REFILL_SECS,
+    ENV_DOWNLOAD_MAX_BYTES,
+    ENV_UPLOAD_MAX_BYTES,
+    ENV_TRUSTED_PROXY_HOPS,
+    ENV_ALLOWED_ORIGINS,
+    ENV_REQUIRE_AUDIENCE,
+    ENV_TTS_BASE_URL,
+    ENV_TTS_BEARER_TOKEN,
+    ENV_TTS_VOICE,
+    ENV_TTS_LANGUAGE,
+    ENV_TTS_EXAGGERATION,
+    crate::device_identity::ENV_BOOTSTRAP_DEVICE_ID,
+    crate::http_diag::ENV_HTTP_DIAG,
+    crate::tool_access::ENV_READ_ONLY,
+    crate::tool_access::ENV_TOOLS,
+    crate::tool_access::ENV_DISABLED_TOOLS,
+    "MATRIX_MCP_LOG_FORMAT",
+];
+
+/// The names that look like a setting of this server but are none, sorted.
+pub fn unknown_settings(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut unknown: Vec<String> = names
+        .into_iter()
+        .filter(|name| name.starts_with(ENV_PREFIX) && !KNOWN_ENV.contains(&name.as_str()))
+        .collect();
+    without_service_links(ENV_PREFIX, &mut unknown);
+    unknown.sort_unstable();
+    unknown
+}
+
+/// Kubernetes sets `…SERVICE_HOST`, `…PORT` and more by itself where a Service
+/// has the name of this server.
+fn without_service_links(prefix: &str, names: &mut Vec<String>) {
+    if names.contains(&format!("{prefix}SERVICE_HOST")) {
+        names.retain(|name| {
+            let rest = &name[prefix.len()..];
+            !rest.starts_with("SERVICE_") && !rest.starts_with("PORT")
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_kubernetes_adds_is_not_called_unknown() {
+    let left = |names: &[&str]| {
+        let mut names = names.iter().map(|name| format!("X_{name}")).collect();
+        without_service_links("X_", &mut names);
+        names
+    };
+    let added = ["SERVICE_HOST", "SERVICE_PORT_HTTP", "PORT", "PORT_80_TCP"];
+    assert!(left(&added).is_empty());
+    assert_eq!(left(&["SERVICE_HOST", "READONLY"]), ["X_READONLY"]);
+    assert_eq!(left(&["PORT"]), ["X_PORT"]);
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Our own public URL (e.g. `https://matrix-mcp.example.com`). Never
@@ -305,6 +377,9 @@ impl Config {
             );
         }
         validate_url(&resource_url, ENV_RESOURCE_URL)?;
+        if resource_url.ends_with("/mcp") {
+            anyhow::bail!("{ENV_RESOURCE_URL} must not end in /mcp; the server adds it");
+        }
         validate_url(&authorization_server, ENV_AUTH_SERVER_URL)?;
         validate_url(&homeserver_url, ENV_HOMESERVER_URL)?;
         Ok(Self {
@@ -629,7 +704,16 @@ fn resolve_metrics_bind_addr(
 }
 
 fn require_env(key: &str) -> Result<String> {
-    std::env::var(key).with_context(|| format!("required env var {key} is not set"))
+    let value = std::env::var(key).with_context(|| format!("required env var {key} is not set"))?;
+    not_blank(key, value)
+}
+
+fn not_blank(key: &str, value: String) -> Result<String> {
+    anyhow::ensure!(
+        !value.trim().is_empty(),
+        "required env var {key} is set but empty"
+    );
+    Ok(value)
 }
 
 fn validate_url(url: &str, key: &str) -> Result<()> {
@@ -709,7 +793,7 @@ mod tests {
     #[test]
     fn unset_origins_default_to_the_public_origin_and_loopback() {
         let cfg = Config::new(
-            "https://mcp.example.test:8443/mcp",
+            "https://mcp.example.test:8443",
             "https://auth.example.test/",
             "https://matrix.example.test",
             "example.test",
@@ -957,6 +1041,41 @@ mod tests {
         assert!((parse_tts_exaggeration(Some("0.6")).unwrap() - 0.6).abs() < f32::EPSILON);
         assert!(parse_tts_exaggeration(Some("1.5")).is_err());
         assert!(parse_tts_exaggeration(Some("loud")).is_err());
+    }
+
+    #[test]
+    fn an_address_that_already_has_the_mcp_path_is_refused() {
+        for url in ["https://example.test/mcp", "https://example.test/mcp/"] {
+            let err = Config::new(
+                url,
+                "https://auth.example.test",
+                "https://matrix.example.test",
+                "example.test",
+                bind(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("must not end in /mcp"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_required_setting_must_not_be_blank() {
+        for blank in ["", "  "] {
+            let err = not_blank(ENV_INTROSPECTION_CLIENT_ID, blank.to_owned()).unwrap_err();
+            assert!(err.to_string().contains("is set but empty"), "{err}");
+        }
+        assert_eq!(not_blank(ENV_STORE_DIR, "/x".to_owned()).unwrap(), "/x");
+    }
+
+    #[test]
+    fn only_a_misspelled_setting_is_unknown() {
+        let example = include_str!("../.env.example")
+            .lines()
+            .filter_map(|line| Some(line.trim_start_matches("# ").split_once('=')?.0.to_owned()))
+            .filter(|name| name.starts_with(ENV_PREFIX));
+        assert_eq!(example.clone().count(), KNOWN_ENV.len());
+        let names = example.chain(["PATH", "MATRIX_MCP_TEST_TYPO"].map(str::to_owned));
+        assert_eq!(unknown_settings(names), ["MATRIX_MCP_TEST_TYPO"]);
     }
 
     /// Every setting in the code is in the README table, and the other way round.

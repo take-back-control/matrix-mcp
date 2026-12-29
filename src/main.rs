@@ -120,7 +120,7 @@ async fn main() -> Result<()> {
     let metrics_bind_addr = cfg.metrics_bind_addr;
     let app = build_app(cfg)?;
 
-    let listener = TcpListener::bind(bind_addr).await?;
+    let listener = listen(bind_addr, "MATRIX_MCP_BIND_ADDR").await?;
     info!(%bind_addr, "matrix-mcp listening (public)");
 
     // Internal-only metrics listener. Distinct port so the public Service
@@ -131,11 +131,18 @@ async fn main() -> Result<()> {
     // rather than relying solely on Service/NetworkPolicy configuration.
     // Falls back to 127.0.0.1 in local dev (no K8s). No auth on this
     // listener — adding auth would require Alloy reconfiguration.
-    let metrics_listener = TcpListener::bind(metrics_bind_addr).await?;
+    let metrics_listener = listen(metrics_bind_addr, "MATRIX_MCP_METRICS_BIND_ADDR").await?;
     info!(%metrics_bind_addr, "matrix-mcp metrics listening (internal)");
     let served = serve(listener, app, metrics_listener).await;
     telemetry::shutdown().await;
     served
+}
+
+/// Opens the port. The error names the address and the setting it comes from.
+async fn listen(address: std::net::SocketAddr, setting: &str) -> Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address} ({setting})"))
 }
 
 /// Reads all settings, prints what they lead to and exits. Contacts nobody.
@@ -144,6 +151,10 @@ fn check_config() -> Result<()> {
     let cfg = Config::check_env()?;
     let tools = MatrixMcpService::router(&cfg.tool_access)?.list_all();
     println!("Settings are valid.");
+    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    for name in config::unknown_settings(names) {
+        println!("Unknown setting, ignored: {name}");
+    }
     println!(
         "Address:    {}",
         oauth_metadata::mcp_resource(&cfg.resource_url)
@@ -366,13 +377,7 @@ fn build_router(
     // `/setup` lives next to `/mcp` on the same public origin.
     let deployment = crate::mcp::Deployment {
         server_name: cfg.server_name.clone(),
-        setup_url: format!(
-            "{}/setup",
-            cfg.resource_url
-                .strip_suffix("/mcp")
-                .unwrap_or(&cfg.resource_url)
-                .trim_end_matches('/')
-        ),
+        setup_url: format!("{}/setup", cfg.resource_url),
         read_only: cfg.tool_access.read_only,
     };
     let session_pepper: Arc<str> = clients.pepper().into();
@@ -897,6 +902,14 @@ mod tests {
             .await;
         let app = router(test_config(&mas_mock.uri(), "https://res.example"));
         (mas_mock, app)
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_is_named_with_its_setting() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = taken.local_addr().unwrap();
+        let error = listen(address, "SETTING").await.unwrap_err().to_string();
+        assert_eq!(error, format!("cannot listen on {address} (SETTING)"));
     }
 
     #[tokio::test]
