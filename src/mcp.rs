@@ -10138,7 +10138,15 @@ fn without_corrections<T>(list: Vec<T>, shown: impl for<'a> Fn(&'a T) -> Shown<'
             }
         }
     }
-    let latest: HashSet<String> = latest.into_values().map(|(_, id)| id).collect();
+    let latest: HashSet<String> = latest
+        .iter()
+        .filter(|((replaces, sender, readable), this)| {
+            // An older one without its key is outdated.
+            let text = (replaces.clone(), sender.clone(), true);
+            *readable || latest.get(&text).is_none_or(|text| *this > text)
+        })
+        .map(|(_, (_, id))| id.clone())
+        .collect();
     list.into_iter()
         .filter(|item| {
             let item = shown(item);
@@ -10885,6 +10893,9 @@ mod tests {
             kept.iter().map(|item| item.0).collect::<Vec<_>>(),
             ["$c2", "$c3"]
         );
+        let list = vec![("$c1", "$a", "@alice", 9), ("$c2", "$a", "@alice", 10)];
+        let kept = super::without_corrections(list, shown);
+        assert_eq!(kept.iter().map(|item| item.0).collect::<Vec<_>>(), ["$c2"]);
     }
 
     #[test]
