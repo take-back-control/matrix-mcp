@@ -16,6 +16,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- `search_messages` says in its answer how many encrypted rooms it could not search. Before, an empty result read as if nobody had written the word.
 - A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
 - When the disk of the server is full, the error says so, also for each room of `send_bulk` and `send_broadcast`. Before, it named neither the server nor what to do, and after a restart it showed a path.
 - `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.

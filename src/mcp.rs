@@ -2155,6 +2155,23 @@ pub struct SearchMessagesResult {
     /// Homeserver-reported approximate total number of matching events.
     /// Falls back to `results.len()` when the homeserver omits the count.
     pub total: u64,
+    /// Present when rooms of the search are encrypted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// An empty result reads like "nobody wrote that", but the homeserver cannot
+/// search what it cannot read.
+fn not_searched(encrypted_rooms: usize) -> Option<String> {
+    let rooms = match encrypted_rooms {
+        0 => return None,
+        1 => "1 room is".to_owned(),
+        many => format!("{many} rooms are"),
+    };
+    Some(format!(
+        "{rooms} encrypted, and messages there were not searched. Page \
+         `read_recent_messages` to look for them."
+    ))
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -7099,8 +7116,8 @@ impl MatrixMcpService {
     #[tool(
         description = "Search Matrix room history by full-text query. \
                        Scope to one room with room_id or search across all joined rooms. \
-                       Encrypted messages are not searchable, so an empty result does \
-                       not mean the message is absent; page read_recent_messages instead. \
+                       Encrypted messages are not searchable; `note` says how many rooms \
+                       that leaves out. \
                        A text over 4,000 characters is cut and says so; `read_message` has all of it. \
                        SECURITY: each hit's `untrusted_body` field wraps message text \
                        in `<matrix:message trust=\"external\">` tags with \
@@ -7230,6 +7247,19 @@ impl MatrixMcpService {
             let res = structured_result(&SearchMessagesResult {
                 results: hits,
                 total,
+                note: not_searched(
+                    client
+                        .joined_rooms()
+                        .iter()
+                        .filter(|room| {
+                            params
+                                .room_id
+                                .as_deref()
+                                .is_none_or(|id| room.room_id().as_str() == id)
+                        })
+                        .filter(|room| room.encryption_state().is_encrypted())
+                        .count(),
+                ),
             });
             Ok::<_, ErrorData>((res, count))
         }
@@ -10355,6 +10385,13 @@ fn resolve_room(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_says_how_many_rooms_it_left_out() {
+        assert_eq!(super::not_searched(0), None);
+        assert!(super::not_searched(1).unwrap().starts_with("1 room is"));
+        assert!(super::not_searched(3).unwrap().starts_with("3 rooms are"));
+    }
 
     // ---- media upload --------------------------------------------------
 
