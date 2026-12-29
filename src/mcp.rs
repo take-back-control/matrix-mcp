@@ -2203,6 +2203,31 @@ pub struct SearchMessagesResult {
     pub note: Option<String>,
 }
 
+/// Why the homeserver refused to search `only`: the user is not in it.
+/// Synapse says only that its "state is empty".
+fn not_in_room(
+    client: &matrix_sdk::Client,
+    only: Option<&str>,
+    error: &matrix_sdk::HttpError,
+) -> Option<ErrorData> {
+    let id = only?;
+    let refused = error
+        .as_client_api_error()
+        .is_some_and(|error| matches!(error.status_code.as_u16(), 403 | 404));
+    let joined = client
+        .joined_rooms()
+        .iter()
+        .any(|room| room.room_id().as_str() == id);
+    (refused && !joined).then(|| {
+        ErrorData::invalid_params(
+            format!(
+                "you are not in the room {id}, or it does not exist; `list_joined_rooms` has your rooms"
+            ),
+            None,
+        )
+    })
+}
+
 /// The rooms that a search over `only` or all joined rooms could not read. The
 /// client may not know yet whether a room is encrypted, so it asks then.
 async fn left_out(client: &matrix_sdk::Client, only: Option<&str>) -> Option<String> {
@@ -7249,7 +7274,10 @@ impl MatrixMcpService {
             let response = client
                 .send(search_events::v3::Request::new(categories))
                 .await
-                .map_err(|e| upstream::failed("search", e))?;
+                .map_err(|e| {
+                    not_in_room(&client, params.room_id.as_deref(), &e)
+                        .unwrap_or_else(|| upstream::failed("search", e))
+                })?;
 
             let room_events = response.search_categories.room_events;
             // Homeserver-reported approximate total (may be absent).
