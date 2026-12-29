@@ -2185,6 +2185,8 @@ pub struct UnreadRoomSummary {
     /// `origin_server_ts` (ms since epoch) of the latest event. Used
     /// to sort the response by recency.
     pub latest_origin_server_ts: Option<u64>,
+    /// `true` if the name matched a prompt-injection signature.
+    pub suspicious: Option<bool>,
 }
 
 /// Per-room activity entry returned by `list_recent_activity`. Same
@@ -4766,9 +4768,11 @@ impl MatrixMcpService {
                     {
                         return None;
                     }
+                    let display_name = room.cached_display_name().map(|n| n.to_string());
                     Some(UnreadRoomSummary {
                         room_id: room.room_id().to_string(),
-                        display_name: room.cached_display_name().map(|n| n.to_string()),
+                        suspicious: any_suspicious([display_name.as_deref()]),
+                        display_name,
                         encrypted: room.encryption_state().is_encrypted(),
                         unread_messages,
                         unread_notifications,
@@ -11046,7 +11050,8 @@ mod tests {
                         state("m.room.member", me, me, join("Anna")),
                         state("m.room.member", other, other, join(ORDER)),
                         state("m.room.topic", "", me, topic),
-                    ]}}},
+                        state("m.room.name", "", other, name.clone()),
+                    ]}, "unread_notifications": {"notification_count": 1}}},
                     "invite": {"!book:example.org": {"invite_state": {"events": [
                         state("m.room.member", other, other, join("Dmitri")),
                         state("m.room.member", me, other, pending),
@@ -11087,6 +11092,8 @@ mod tests {
         assert_eq!(invites["invites"][0]["suspicious"], true, "{invites}");
         let info = call!(service.room_info, ctx(), {"room_id": ROOM}).unwrap();
         assert_eq!(info["suspicious"], true, "{info}");
+        let unread = call!(service.get_unread_summary, ctx(), {}).unwrap();
+        assert_eq!(unread["rooms"][0]["suspicious"], true, "{unread}");
         let members = call!(service.room_members, ctx(), {"room_id": ROOM}).unwrap();
         for member in members["members"].as_array().unwrap() {
             let flagged = member.get("suspicious").is_some();

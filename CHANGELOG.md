@@ -11,7 +11,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 - `read_message` reads one message by its id, such as a pinned one.
 - `list_joined_rooms` says with whom a direct chat is, and flags a suspicious name or topic.
 - `admin_get_power_levels` lists the creators of a room, who stand above every level in new rooms. `room_members` marks them with `is_room_creator`; their `power_level` is `null` there.
-- `invites_list` flags a suspicious room name. `room_info`, `room_members`, `users_search`, `users_get_profile` and `get_space_hierarchy` flag suspicious names and topics too, and the room list shows a badge.
+- `invites_list` and `get_unread_summary` flag a suspicious room name. `room_info`, `room_members`, `users_search`, `users_get_profile` and `get_space_hierarchy` flag suspicious names and topics too, and the room list shows a badge.
 - `--check-config` names each `MATRIX_MCP_` variable that the server does not know, such as a misspelled one.
 
 ### Changed
