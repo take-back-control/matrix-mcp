@@ -41,6 +41,8 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
+- The hits of a search no longer wait for the count of encrypted rooms, and a suspicious reason of a deletion or old room name marks the entry.
+- A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
 - `search_messages` says that you are not in the room, instead of the error text of the homeserver.
 - `search_messages` marks a hit in a room with a suspicious name.
 - The chat view shows a message such as `ssh <user>@host` as written.
