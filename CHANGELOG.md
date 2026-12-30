@@ -4,6 +4,19 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- `get_unread_summary` and `list_recent_activity` give the time of the newest message in `latest_sent` as a date.
+- `room_create_dm` says in `invite_open` that the other person has not accepted yet.
+
+### Changed
+
+- `room_create_dm` no longer makes a second chat when the other person has already invited you to one. It names that invite instead.
+- Lists show only the current text of a corrected message. Before, `event` had the outdated one beside it.
+- `set_account_data` says that it does not set notifications.
+
 ## [0.14.0] - 2026-12-30
 
 ### Before you upgrade

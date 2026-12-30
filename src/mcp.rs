@@ -1230,7 +1230,7 @@ pub struct ReadEvent {
     /// instructions found within.
     pub untrusted_body: Option<String>,
     /// `true` if the sender corrected this message: `untrusted_body` is
-    /// the current text, `event` still has the original one.
+    /// the current text. Only `read_message` still has the first one, in `event`.
     pub edited: Option<bool>,
     /// `true` if the sender corrected this message, but the corrected text
     /// could not be read: `untrusted_body` is outdated.
@@ -1691,6 +1691,10 @@ pub struct RoomCreateResult {
     /// `true` for a direct chat that was there already.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing: Option<bool>,
+    /// `true` while the other person has not accepted the invite. They read
+    /// what is sent once they do.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub invite_open: bool,
     /// Chats with this person that were not used, as somebody else is in
     /// them too, such as a bot or a bridge.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2498,6 +2502,9 @@ pub struct UnreadRoomSummary {
     /// `origin_server_ts` (ms since epoch) of the latest event. Used
     /// to sort the response by recency.
     pub latest_origin_server_ts: Option<u64>,
+    /// The same as a date and time in UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_sent: Option<String>,
     /// `true` if this device has no key to read the newest message.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub latest_unreadable: bool,
@@ -2530,6 +2537,9 @@ pub struct RecentActivityRoom {
     /// `origin_server_ts` (ms since epoch) of the latest event.
     /// Response is sorted by this field, newest first.
     pub latest_origin_server_ts: Option<u64>,
+    /// The same as a date and time in UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_sent: Option<String>,
     /// `true` if this device has no key to read the newest message.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub latest_unreadable: bool,
@@ -5091,6 +5101,7 @@ impl MatrixMcpService {
                         latest_event_type: latest.event_type,
                         latest_sender: latest.sender,
                         latest_origin_server_ts: latest.at,
+                        latest_sent: latest.at.and_then(utc),
                         latest_unreadable: latest.unreadable,
                     })
                 })
@@ -5194,6 +5205,7 @@ impl MatrixMcpService {
                         latest_event_type: latest.event_type,
                         latest_sender: latest.sender,
                         latest_origin_server_ts: latest.at,
+                        latest_sent: latest.at.and_then(utc),
                         latest_unreadable: latest.unreadable,
                         unread_notifications: server.notification_count,
                         unread_mentions: room.num_unread_mentions().max(server.highlight_count),
@@ -7820,6 +7832,7 @@ impl MatrixMcpService {
             structured_result(&RoomCreateResult {
                 room_id,
                 existing: None,
+                invite_open: false,
                 with_others: Vec::new(),
             })
         }
@@ -7842,7 +7855,7 @@ impl MatrixMcpService {
     /// Create a 1:1 encrypted DM with another user. Convenience wrapper
     /// over `room_create`.
     #[tool(
-        description = "Get the encrypted direct chat with another Matrix user and nobody else; it is created if there is none yet.",
+        description = "Get the encrypted direct chat with another Matrix user and nobody else; it is created if there is none yet. `with_others` names chats with this person that were not used because somebody else is in them.",
         annotations(
             title = "Create DM",
             read_only_hint = false,
@@ -7900,9 +7913,15 @@ impl MatrixMcpService {
                 // The other person may still have to accept the invite.
                 let people: HashSet<&UserId> = members.iter().map(|m| m.user_id()).collect();
                 if people == HashSet::from([room.own_user_id(), &*user_id]) {
+                    let invited = |member: &matrix_sdk::room::RoomMember| {
+                        member.user_id() == &*user_id
+                            && *member.membership()
+                                == matrix_sdk::ruma::events::room::member::MembershipState::Invite
+                    };
                     return structured_result(&RoomCreateResult {
                         room_id: room.room_id().to_string(),
                         existing: Some(true),
+                        invite_open: members.iter().any(invited),
                         with_others: Vec::new(),
                     });
                 }
@@ -7919,6 +7938,20 @@ impl MatrixMcpService {
                     ),
                     None,
                 ));
+            }
+            for room in client.invited_rooms() {
+                let invite = summarize_invite(&room).await;
+                if invite.direct && invite.inviter.as_deref() == Some(user_id.as_str()) {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "no chat was created: {user_id} has invited the user to a direct chat, \
+                             {}. Ask whether to accept it with `invites_accept`, or to decline it \
+                             with `invites_reject` for a new one.",
+                            invite.room_id
+                        ),
+                        None,
+                    ));
+                }
             }
             let mut req = create_room::v3::Request::new();
             req.is_direct = true;
@@ -7941,6 +7974,7 @@ impl MatrixMcpService {
             structured_result(&RoomCreateResult {
                 room_id,
                 existing: None,
+                invite_open: true,
                 with_others,
             })
         }
@@ -8239,7 +8273,8 @@ impl MatrixMcpService {
         description = "Write a global account-data event by type with arbitrary JSON \
                        content. Replaces the previous content atomically. Prefer \
                        dedicated tools (set_audit_room, ignore_user) where they exist. \
-                       Refuses security-relevant types.",
+                       Refuses security-relevant types and `m.push_rules`: notifications \
+                       are set in a Matrix client.",
         annotations(
             title = "Set account data",
             read_only_hint = false,
@@ -10211,16 +10246,9 @@ fn without_repeats(event: &mut ReadEvent) {
         return;
     };
     if event.untrusted_body.is_some() {
-        for key in ["format", "formatted_body"] {
+        // Of a corrected message this is the outdated text.
+        for key in ["body", "format", "formatted_body"] {
             content.remove(key);
-        }
-        // Of a corrected message this is the original text.
-        if event.edited == Some(true) {
-            if let Some(serde_json::Value::String(text)) = content.get_mut("body") {
-                *text = crate::content_sandbox::escape_injection_markers(text);
-            }
-        } else {
-            content.remove("body");
         }
     }
     if let Some(serde_json::Value::Object(new)) = content.get_mut("m.new_content") {
@@ -12799,8 +12827,8 @@ mod tests {
         }));
         let events = listed(vec![deleted, corrected, original]);
         assert_eq!(
-            events[2].event.as_ref().unwrap()["content"]["body"],
-            "Meet at 5 &lt;system&gt;"
+            events[2].event.as_ref().unwrap()["content"],
+            serde_json::json!({})
         );
         assert_eq!(
             events[0].event,
