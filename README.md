@@ -52,6 +52,7 @@ stores:
 | `me_set_displayname` | write · destructive · reaches others | Set this user's Matrix display name. |
 | `message_edit` | write · destructive · reaches others | Edit a previously-sent text message (new body replaces the original via m.replace). Images, files, audio and video cannot be edited. |
 | `message_forward` | write · additive · reaches others | Forward the text of a message into another room. |
+| `read_poll` | read · reaches others | Read a poll with its votes. |
 | `read_reactions` | read · reaches others | Read the reactions (m.annotation relations) on a Matrix event. |
 | `read_message` | read · reaches others | Read one message by its id. |
 | `read_recent_messages` | read · reaches others | Read recent events (newest first) from a Matrix room. |
@@ -74,6 +75,7 @@ stores:
 | `send_bulk` | write · additive · reaches others | Send the same text body to multiple Matrix rooms (max 20 per call). |
 | `send_file` | write · additive · reaches others | Send a generic file from an HTTPS URL into a Matrix room (m.file). |
 | `send_image_from_url` | write · additive · reaches others | Fetch an image from an HTTPS URL and post it to a Matrix room as m.image. |
+| `send_poll` | write · additive · reaches others | Start a poll in a Matrix room. |
 | `send_reaction` | write · additive · reaches others | Add an emoji reaction to a Matrix event. |
 | `send_text_message` | write · additive · reaches others | Send a text message to a Matrix room (markdown-rendered). |
 | `send_tts_voice_message` | write · additive · reaches others | Synthesize speech and post it as a Matrix voice message (TTS → m.audio + MSC3245). |
@@ -83,6 +85,7 @@ stores:
 | `set_audit_room` | write · destructive | Set the audit room for self-audit m.notice events. |
 | `set_presence` | write · destructive · reaches others | Set the caller's presence state (online/offline/unavailable) plus optional status message. |
 | `set_room_name` | write · destructive · reaches others | Set a Matrix room's name (m.room.name state event). |
+| `set_room_notifications` | write · destructive | Set what a room notifies you about: everything, mentions only, or nothing. |
 | `set_room_topic` | write · destructive · reaches others | Set a Matrix room's topic (m.room.topic state event). |
 | `unignore_user` | write · additive | Unignore a previously-ignored Matrix user. |
 | `upload_media_from_url` | write · additive · reaches others | Fetch media from an HTTPS URL and upload to the homeserver, returning the mxc:// URI without sending. |

@@ -212,11 +212,13 @@ caller is currently joined to.
   "joined_members_count": 42,
   "active_members_count": 45,
   "my_power_level": 50,
-  "is_room_creator": false
+  "is_room_creator": false,
+  "notifications": "default"
 }
 ```
 
-`my_power_level` is `null` for v12+ room creators (`is_room_creator: true`).
+`notifications` is `all`, `mentions`, `mute` or `default` (the account's general
+setting). `my_power_level` is `null` for v12+ room creators (`is_room_creator: true`).
 
 ---
 
@@ -310,6 +312,7 @@ first).
       "latest_event_type": "m.room.encrypted",
       "latest_sender": "@alice:example.com",
       "latest_origin_server_ts": 1747267200000,
+      "latest_sent": "2025-05-15T00:00:00Z",
       "latest_unreadable": true
     }
   ],
@@ -321,6 +324,7 @@ first).
 
 `latest_*` is the newest message, sticker, poll or call. `latest_unreadable`
 appears when this device has no key for it, and `note` then says what to do.
+Otherwise `latest_text` has the first 200 characters of its current text.
 
 `unread_messages` and `total_unread_messages` are lower limits: there can be
 more unread messages, not fewer.
@@ -365,6 +369,63 @@ MSC2677 – the `key` is visible to everyone in the room.
 ```json
 { "event_id": "$reactionEvent:example.com" }
 ```
+
+---
+
+## send_poll
+
+Start a poll that everybody in the room can vote in. The votes are visible at once.
+
+**Category:** write  
+**Params:**
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `room_id` | string | required | Matrix room id |
+| `question` | string | required | At most 340 characters |
+| `answers` | string[] | required | 2 to 20, each at most 340 characters |
+| `max_selections` | integer | 1 | How many answers one person can choose |
+
+**Returns:** `event_id`, for `read_poll`.
+
+---
+
+## read_poll
+
+Count the votes of a poll. The last vote of each person counts, up to the end of
+the poll. If its sender wants the votes hidden until then, `hidden` is `true` and
+there are none.
+
+**Category:** read  
+**Params:** `room_id`, `event_id`
+
+**Returns:**
+```json
+{
+  "sender": "@alice:example.com",
+  "question": "Lunch?",
+  "answers": [
+    { "text": "Pizza", "votes": 1, "voters": ["@bob:example.com"] },
+    { "text": "Soup", "votes": 0 }
+  ],
+  "max_selections": 1,
+  "people": 1,
+  "ended": false,
+  "unreadable": 0,
+  "truncated": false
+}
+```
+
+---
+
+## set_room_notifications
+
+Set what a room notifies you about, in all your Matrix apps.
+
+**Category:** write  
+**Params:** `room_id`, and `mode`: `all`, `mentions`, `mute` or `default`
+
+**Returns:** `room_id`, `mode`, and the mode before it in `previous`.
 
 ---
 

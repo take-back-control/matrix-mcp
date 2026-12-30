@@ -29,7 +29,9 @@ mod metrics;
 mod missing;
 mod oauth_metadata;
 mod orders;
+mod polls;
 mod rate_limit;
+mod room_notifications;
 mod session;
 mod session_store;
 mod setup;
@@ -1238,6 +1240,9 @@ mod tests {
         ("read_message", true, false, true, true),
         ("read_thread", true, false, true, true),
         ("read_reactions", true, false, true, true),
+        ("read_poll", true, false, true, true),
+        ("send_poll", false, false, false, true),
+        ("set_room_notifications", false, true, true, false),
         ("send_text_message", false, false, false, true),
         ("message_edit", false, true, false, true),
         ("message_forward", false, false, false, true),
