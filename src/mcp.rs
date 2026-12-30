@@ -6784,10 +6784,10 @@ impl MatrixMcpService {
 
     /// End a poll that the user started.
     #[tool(
-        description = "End a poll in a Matrix room and get the result. Only the poll's `sender` \
-                       can end it, so the user must have started it. This cannot be undone: \
-                       later votes do not count. The room is told that the poll has ended, \
-                       not the result.",
+        description = "End a poll that the user started in a Matrix room and get the result. \
+                       This cannot be undone: later votes do not count. The room is told \
+                       that the poll has ended. If the votes were hidden until then, \
+                       everybody can see them from now on.",
         annotations(
             title = "End poll",
             read_only_hint = false,
@@ -6813,7 +6813,8 @@ impl MatrixMcpService {
             let (event_id, _, state) = poll_of(&room, event_id).await?;
             if state.sender.as_deref() != client.user_id().map(matrix_sdk::ruma::UserId::as_str) {
                 return Err(ErrorData::invalid_params(
-                    "nothing was sent: somebody else started this poll",
+                    "nothing was sent: somebody else started this poll, and this tool ends only the \
+                     user's own",
                     None,
                 ));
             }

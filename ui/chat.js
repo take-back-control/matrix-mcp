@@ -32,9 +32,9 @@ function plain(text) {
 const isPoll = (e) => /^(?:org\.matrix\.msc3381|m)\.poll\.start$/.test(e.event?.type) && Boolean(e.event_id);
 /** A corrected poll whose first version is not in the list. */
 function pollText(content) {
-  const start = content?.["org.matrix.msc3381.poll.start"] || content?.["m.poll"], text = (part) => part?.["org.matrix.msc1767.text"] ?? part?.["m.text"]?.[0]?.body ?? part?.body;
+  const start = content?.["org.matrix.msc3381.poll.start"] || content?.["m.poll"], text = (part) => [part?.["org.matrix.msc1767.text"], part?.["m.text"]?.[0]?.body, part?.body].find((x) => typeof x === "string") ?? "";
   if (!start || !Array.isArray(start.answers)) return undefined;
-  return ["Poll: " + String(text(start.question) ?? ""), ...start.answers.slice(0, 20).filter(Boolean).map((a) => "- " + String(text(a) ?? ""))].join("\n");
+  return [text(start.question), ...start.answers.slice(0, 20).filter(Boolean).map((a) => "- " + text(a))].join("\n");
 }
 /** Fetches the votes of the newest polls. Without them a poll is shown as its text. */
 async function loadPolls() {
@@ -50,12 +50,12 @@ function messages(events) {
   for (const e of events) {
     const raw = e.event || {}, content = raw.content || {}, rel = content["m.relates_to"] || {};
     if (e.status === "unable_to_decrypt") { list.push({ e, off: "This message could not be decrypted." }); continue; }
-    if (raw.type === "m.reaction") { if (rel.key) reactions.push([rel, e.sender]); continue; }
+    if (raw.type === "m.reaction") { if (typeof rel.key === "string") reactions.push([rel, e.sender]); continue; }
     if (rel.rel_type === "m.replace") { edits.push([rel.event_id, e, content["m.new_content"]?.body ?? pollText(content["m.new_content"])]); continue; }
     if (raw.type !== "m.room.message" && raw.type !== "m.sticker" && !isPoll(e)) continue;
     const text = textOf(e);
     if (text === null) { list.push({ e, off: raw.unsigned?.redacted_because ? "This message was deleted." : "This message has no text." }); continue; }
-    const kind = raw.type === "m.sticker" ? "Sticker" : isPoll(e) ? "Poll" : FILES[content.msgtype];
+    const kind = raw.type === "m.sticker" ? "Sticker" : isPoll(e) ? "Poll" : typeof content.msgtype === "string" && Object.hasOwn(FILES, content.msgtype) ? FILES[content.msgtype] : undefined;
     list.push({ e, kind, text, poll: e.poll?.answers && e.poll, edited: e.edited, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
   }
   for (const m of list) if (m.e.event_id) by.set(m.e.event_id, m);
@@ -66,6 +66,11 @@ function messages(events) {
     let m = by.get(id);
     if (!m) { list.push(m = { e }); by.set(id, m); }
     if (m.e.sender !== e.sender || m.off) continue;
+    if (typeof e.event.content["m.new_content"].body !== "string") {
+      m.kind = "Poll";
+      // The votes came with an older question.
+      if (m.poll?.edit_unreadable) m.poll = null;
+    }
     m.text = text; m.edited = true; m.suspicious ||= e.suspicious;
   }
   for (const [{ event_id, key }, sender] of reactions) {
