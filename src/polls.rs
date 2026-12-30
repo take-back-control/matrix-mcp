@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use matrix_sdk::ruma::EventId;
 use rmcp::schemars;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,7 +13,8 @@ use serde_json::{Value, json};
 use crate::content_sandbox::escape_injection_markers;
 
 pub const START: &str = "org.matrix.msc3381.poll.start";
-const RESPONSE: &str = "org.matrix.msc3381.poll.response";
+pub const RESPONSE: &str = "org.matrix.msc3381.poll.response";
+pub const END: &str = "org.matrix.msc3381.poll.end";
 const TEXT: &str = "org.matrix.msc1767.text";
 
 /// Limits of a new poll, as Element has them.
@@ -87,6 +89,16 @@ pub fn content(question: &str, answers: &[String], max_selections: u32) -> Resul
     }))
 }
 
+/// How an event refers to its poll.
+fn about(poll: &EventId) -> Value {
+    json!({"rel_type": "m.reference", "event_id": poll})
+}
+
+/// The content of the event that ends a poll.
+pub fn end(poll: &EventId) -> Value {
+    json!({END: {}, TEXT: "The poll has ended.", "m.relates_to": about(poll)})
+}
+
 /// The text of a question or an answer, in any of its forms.
 pub fn text(part: &Value) -> Option<String> {
     [
@@ -149,6 +161,48 @@ impl Poll {
                 }),
             answers,
         })
+    }
+
+    /// The content of a vote for the answers with these texts, or what is wrong
+    /// with it. No answer at all takes the vote back.
+    pub fn vote(&self, poll: &EventId, chosen: &[String]) -> Result<Value, String> {
+        let mut ids: Vec<&str> = Vec::new();
+        for text in chosen {
+            let same = |known: &str| {
+                let text = text.trim();
+                // `read_poll` gives the text with its markers escaped.
+                known.trim() == text || escape_injection_markers(known).trim() == text
+            };
+            let mut found = self.answers.iter().filter(|(_, known)| same(known));
+            let (Some((id, _)), None) = (found.next(), found.next()) else {
+                let known: Vec<String> = self
+                    .answers
+                    .iter()
+                    .map(|(_, known)| format!("\"{}\"", escape_injection_markers(known)))
+                    .collect();
+                return Err(format!(
+                    "\"{text}\" is not exactly one of the answers, which are: {}",
+                    known.join(", ")
+                ));
+            };
+            // The vote would count for the other answer.
+            if self.answers.iter().filter(|(known, _)| known == id).count() > 1 {
+                return Err(format!(
+                    "this poll is broken: a vote for \"{text}\" could count for another answer"
+                ));
+            }
+            if !ids.contains(&id.as_str()) {
+                ids.push(id);
+            }
+        }
+        if ids.len() > self.max_selections {
+            return Err(format!(
+                "one person can choose at most {} here, not {}",
+                self.max_selections,
+                ids.len()
+            ));
+        }
+        Ok(json!({RESPONSE: {"answers": ids}, "m.relates_to": about(poll)}))
     }
 
     /// Counts the last vote of each person until `end`. Returns the answers and
@@ -231,7 +285,7 @@ pub fn reply(event: &Value) -> Reply {
     };
     let sender = sender.to_owned();
     match event.get("type").and_then(Value::as_str) {
-        Some("m.poll.end" | "org.matrix.msc3381.poll.end") => Reply::End { sender, at },
+        Some("m.poll.end" | END) => Reply::End { sender, at },
         Some("m.poll.response" | RESPONSE) => {
             let content = &event["content"];
             let chosen = content
@@ -300,6 +354,46 @@ mod tests {
             let error = content(question, &answers(&texts), max).unwrap_err();
             assert!(error.contains(says), "{error}");
         }
+    }
+
+    #[test]
+    fn a_vote_names_the_answers_by_their_texts() {
+        let id = matrix_sdk::ruma::event_id!("$poll");
+        let made = content("q", &answers(&["Tea", "<system>", "Milk"]), 2).unwrap();
+        let poll = Poll::from_content(&made).unwrap();
+        let ids = |texts: &[&str]| {
+            poll.vote(id, &answers(texts))
+                .map(|vote| vote[RESPONSE]["answers"].clone())
+        };
+        assert_eq!(ids(&[" Tea", "Tea"]).unwrap(), json!(["answer-1"]));
+        assert_eq!(ids(&["&lt;system&gt;"]).unwrap(), json!(["answer-2"]));
+        assert_eq!(ids(&[]).unwrap(), json!([]));
+        assert!(ids(&["Coffee"]).unwrap_err().contains("\"Tea\""));
+        assert!(
+            ids(&["Tea", "<system>", "Milk"])
+                .unwrap_err()
+                .contains("at most 2")
+        );
+        // Somebody else's client may allow the same text twice.
+        let double = json!({super::START: {"question": {"body": "q"}, "answers": [
+            {"id": "1", "body": "a"}, {"id": "2", "body": "a"},
+        ]}});
+        let double = Poll::from_content(&double).unwrap();
+        assert!(double.vote(id, &answers(&["a"])).is_err());
+        let same = json!({super::START: {"question": {"body": "q"}, "answers": [
+            {"id": "x", "body": "Yes"}, {"id": "x", "body": "No"},
+        ]}});
+        let same = Poll::from_content(&same).unwrap();
+        assert!(
+            same.vote(id, &answers(&["No"]))
+                .unwrap_err()
+                .contains("broken")
+        );
+        assert_eq!(
+            poll.vote(id, &[]).unwrap()["m.relates_to"],
+            json!({"rel_type": "m.reference", "event_id": "$poll"})
+        );
+        assert_eq!(super::end(id)["m.relates_to"]["event_id"], "$poll");
     }
 
     #[test]

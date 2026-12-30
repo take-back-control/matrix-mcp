@@ -9,8 +9,9 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 ### Added
 
 - `get_unread_summary` and `list_recent_activity` give the time of the newest message in `latest_sent` as a date.
-- `set_room_notifications` mutes a room or limits it to mentions, and `room_info` shows the setting.
-- `send_poll` starts a poll and `read_poll` counts its votes.
+- `set_room_notifications` mutes a room or limits it to mentions, and `room_info` and `list_joined_rooms` show the setting.
+- `send_poll` starts a poll, `vote_in_poll` votes in one, `read_poll` counts the votes and `end_poll` ends your own.
+- The view of a conversation shows polls with their votes. Before, it left them out.
 - `get_unread_summary` shows the start of the newest message in `latest_text`.
 - `room_create_dm` says in `invite_open` that the other person has not accepted yet.
 

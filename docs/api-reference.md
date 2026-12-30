@@ -54,6 +54,8 @@ List Matrix rooms the authenticated user has joined.
 }
 ```
 
+A room with a notification setting of its own has it in `notifications`: `all`,
+`mentions` or `mute`.
 A space also has `"is_space": true`. Its rooms are in `get_space_hierarchy`.
 `"suspicious": true` marks a name or topic that looks like a prompt injection, also in
 `room_info`, `room_members`, `users_search`, `users_get_profile`, `invites_list` and
@@ -415,6 +417,35 @@ there are none.
   "truncated": false
 }
 ```
+
+---
+
+## vote_in_poll
+
+Vote in a poll, change your vote or take it back. Others in the room see who voted
+for what. A poll that has ended is refused.
+
+**Category:** write  
+**Params:**
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `room_id` | string | required | Matrix room id |
+| `event_id` | string | required | Event id of the poll |
+| `answers` | string[] | required | The texts of the chosen answers, as `read_poll` gives them. Empty takes the vote back |
+
+**Returns:** `event_id` of the vote.
+
+---
+
+## end_poll
+
+End a poll that you started. This cannot be undone, and later votes do not count.
+
+**Category:** write  
+**Params:** `room_id`, `event_id`
+
+**Returns:** `event_id` of the end, and in `result` the final count as `read_poll` gives it.
 
 ---
 

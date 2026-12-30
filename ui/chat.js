@@ -23,9 +23,26 @@ function own(text, quoted) {
 /** The text of a message, out of the wrap that marks it for the model. */
 function textOf(e) {
   if (typeof e.untrusted_body !== "string") return null;
-  const text = e.untrusted_body.replace(/^<matrix:message [^>]*>\n/, "").replace(/\n<\/matrix:message>$/, "");
-  // Only what the server wrote differently; "&lt;b&gt;" in a message stays.
+  return plain(e.untrusted_body.replace(/^<matrix:message [^>]*>\n/, "").replace(/\n<\/matrix:message>$/, ""));
+}
+/** Undoes only what the server wrote differently; "&lt;b&gt;" in a message stays. */
+function plain(text) {
   return text.replace(/&lt;\/?(?:matrix:message|channel)(?:&gt;)?|&lt;\/?(?:system|assistant|user)&gt;|&lt;\|im_(?:start|end)\|&gt;|&#91;\/?INST&#93;/gi, (mark) => mark.replace(/&(lt|gt|#91|#93);/g, (_, name) => ({ lt: "<", gt: ">", "#91": "[", "#93": "]" })[name]));
+}
+const isPoll = (e) => /^(?:org\.matrix\.msc3381|m)\.poll\.start$/.test(e.event?.type) && Boolean(e.event_id);
+/** A corrected poll whose first version is not in the list. */
+function pollText(content) {
+  const start = content?.["org.matrix.msc3381.poll.start"] || content?.["m.poll"], text = (part) => part?.["org.matrix.msc1767.text"] ?? part?.["m.text"]?.[0]?.body ?? part?.body;
+  if (!start || !Array.isArray(start.answers)) return undefined;
+  return ["Poll: " + String(text(start.question) ?? ""), ...start.answers.slice(0, 20).filter(Boolean).map((a) => "- " + String(text(a) ?? ""))].join("\n");
+}
+/** Fetches the votes of the newest polls. Without them a poll is shown as its text. */
+async function loadPolls() {
+  const events = state.events, room_id = state.room?.room_id || state.input.room_id;
+  const polls = events.filter((e) => isPoll(e) && textOf(e) !== null).sort((a, b) => (b.origin_server_ts || 0) - (a.origin_server_ts || 0)).slice(0, 5);
+  if (!polls.length || !room_id || !host.canCallTools) return;
+  await Promise.all(polls.map(async (e) => { try { e.poll = await callTool("read_poll", { room_id, event_id: e.event_id }); } catch { /* The text stays. */ } }));
+  if (state.events === events && state.mode === "chat") draw();
 }
 /** Turns raw events into messages: edits replace the text, reactions are counted. */
 function messages(events) {
@@ -34,12 +51,12 @@ function messages(events) {
     const raw = e.event || {}, content = raw.content || {}, rel = content["m.relates_to"] || {};
     if (e.status === "unable_to_decrypt") { list.push({ e, off: "This message could not be decrypted." }); continue; }
     if (raw.type === "m.reaction") { if (rel.key) reactions.push([rel, e.sender]); continue; }
-    if (rel.rel_type === "m.replace") { edits.push([rel.event_id, e, content["m.new_content"]?.body]); continue; }
-    if (raw.type !== "m.room.message" && raw.type !== "m.sticker") continue;
+    if (rel.rel_type === "m.replace") { edits.push([rel.event_id, e, content["m.new_content"]?.body ?? pollText(content["m.new_content"])]); continue; }
+    if (raw.type !== "m.room.message" && raw.type !== "m.sticker" && !isPoll(e)) continue;
     const text = textOf(e);
     if (text === null) { list.push({ e, off: raw.unsigned?.redacted_because ? "This message was deleted." : "This message has no text." }); continue; }
-    const kind = raw.type === "m.sticker" ? "Sticker" : FILES[content.msgtype];
-    list.push({ e, kind, text, edited: e.edited, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
+    const kind = raw.type === "m.sticker" ? "Sticker" : isPoll(e) ? "Poll" : FILES[content.msgtype];
+    list.push({ e, kind, text, poll: e.poll?.answers && e.poll, edited: e.edited, suspicious: e.suspicious, emote: content.msgtype === "m.emote" });
   }
   for (const m of list) if (m.e.event_id) by.set(m.e.event_id, m);
   for (const m of list) if ((m.reply = by.get(m.e.in_reply_to)) && m.text) m.text = own(m.text, m.reply.text);
@@ -57,13 +74,22 @@ function messages(events) {
   }
   return list.sort((a, b) => time(a.e) - time(b.e));
 }
+function pollBox(poll, edited) {
+  const most = Math.max(...poll.answers.map((a) => a.votes)), voters = (a) => (a.voters || []).slice(0, 5).map(local).join(", ") + (a.votes > 5 ? ` and ${a.votes - 5} more` : "");
+  const facts = [poll.ended ? "Ended" : null, poll.hidden ? "The votes show when the poll ends" : `${poll.people || 0} ${poll.people === 1 ? "person" : "people"} voted`,
+    poll.max_selections > 1 && `Up to ${poll.max_selections} answers each`, (poll.truncated || poll.unreadable > 0) && "Some votes could not be read", poll.edit_unreadable && "A correction could not be read"];
+  return h("div", { class: "poll" }, h("b", {}, plain(poll.question)), edited && h("span", { class: "muted" }, " (edited)"),
+    h("ul", {}, poll.answers.map((a) => h("li", { class: a.votes > 0 && a.votes === most ? "most" : "" }, h("div", { class: "a" }, h("span", {}, plain(a.text)), !poll.hidden && h("span", { class: "n" }, String(a.votes))),
+      !poll.hidden && h("div", { class: "bar", "aria-hidden": "true" }, h("i", { style: { width: (poll.people > 0 ? 100 * a.votes / poll.people : 0) + "%" } })), a.votes > 0 && h("small", {}, voters(a))))),
+    h("small", {}, facts.filter(Boolean).join(" · ")));
+}
 function bubble(m, first) {
   const name = local(m.e.sender), threads = m.e.thread_event_count;
   return h("article", { class: "c" + (first ? " first" : "") }, h("div", {}, first && h("div", { class: "av", "aria-hidden": "true" }, initial(name))),
     h("div", { style: { "min-width": "0" } }, first && h("div", { class: "who" }, h("b", {}, name), h("small", {}, home(m.e.sender)), h("time", {}, timeOf(m.e.origin_server_ts))),
       m.reply && h("div", { class: "re" }, (m.reply.e.sender || "Unknown sender") + ": " + flat(m.reply.text || m.reply.off || "")),
       m.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
-      h("div", { class: "say" + (m.off ? " off" : "") }, m.off || (m.kind ? `${m.kind}: ${m.text}` : m.emote ? `${name} ${m.text}` : m.text), m.edited && h("span", { class: "muted" }, " (edited)")),
+      m.poll && !m.off ? pollBox(m.poll, m.edited) : h("div", { class: "say" + (m.off ? " off" : "") }, m.off || (m.kind ? `${m.kind}: ${m.text}` : m.emote ? `${name} ${m.text}` : m.text), m.edited && h("span", { class: "muted" }, " (edited)")),
       (m.reactions || threads > 0) && h("div", { class: "tags" }, [...(m.reactions || [])].map(([key, { size: n }]) => h("span", {}, n > 1 ? `${key} ${n}` : key)), threads > 0 && h("span", {}, `${threads} ${threads === 1 ? "reply" : "replies"} in thread`))));
 }
 function conversation(list) {
@@ -85,7 +111,7 @@ async function openRoom(room) {
   Object.assign(state, { mode: "chat", room, events: [], failed: null, loading: true }); draw(); focusOn("title");
   try { const data = await callTool("read_recent_messages", { room_id: room.room_id, limit: 30 }); if (state.room === room) state.events = data.events || []; }
   catch (error) { if (state.room === room) state.failed = error.message || "The room could not be opened."; }
-  if (state.room === room) { state.loading = false; if (state.mode === "chat") draw(); }
+  if (state.room === room) { state.loading = false; if (state.mode === "chat") draw(); loadPolls(); }
 }
 const unreadIn = (room) => Math.max(room.unread_messages || 0, room.unread_notifications || 0);
 function roomRow(room) {
@@ -125,6 +151,7 @@ start({
     else if (data.results) Object.assign(state, { mode: "search", hits: data.results, total: data.total });
     else Object.assign(state, { mode: "rooms", rooms: data.rooms || [], unread: data.total_unread_rooms !== undefined, total: data.total_joined_rooms });
     draw();
+    if (data.events) loadPolls();
   },
   redraw: draw,
 });

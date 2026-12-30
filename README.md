@@ -29,6 +29,7 @@ stores:
 | `admin_set_power_level` | write · destructive · reaches others | Set a user's power level in a Matrix room. |
 | `bootstrap_cross_signing` | write · additive | Create a cross-signing identity for the authenticated account so its device stops showing as unverified. |
 | `download_attachment` | read · reaches others | Download an attachment from a Matrix room event and return it as base64, a picture also as an image. |
+| `end_poll` | write · destructive · reaches others | End a poll that the user started. |
 | `get_account_data` | read | Read a global account-data event by type. |
 | `get_event_receipts` | read · reaches others | List the people whose latest public read receipt is exactly on a specific event. An empty list does not mean unread. |
 | `get_presence` | read · reaches others | Get a user's presence state (online/offline/unavailable) plus optional status message. |
@@ -92,6 +93,7 @@ stores:
 | `users_get_profile` | read · reaches others | Fetch another user's public Matrix profile (display name + avatar URL). |
 | `users_search` | read · reaches others | Find people by part of their display name or Matrix user id. |
 | `verify_status` | read | Report the cross-signing / verification status of this matrix-mcp device. |
+| `vote_in_poll` | write · destructive · reaches others | Vote in a poll, change the vote or take it back. |
 | `whoami` | read | Return the authenticated Matrix user id and device id. |
 
 *Access* comes from each tool's MCP annotations (`readOnlyHint`, `destructiveHint`,

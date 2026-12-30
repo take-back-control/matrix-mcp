@@ -11,3 +11,6 @@ button.r:hover:not(:disabled){background:var(--bg2)}.r:disabled{cursor:default}
 .r .n{min-width:0}.r .n>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.r .n b{font-weight:600}.r small{color:var(--fg2);font-size:13px}
 .warn.small{display:inline-block;margin:2px 0;padding:0 7px;font-size:12px}
 .r .end{text-align:right;font-size:13px;color:var(--fg2)}.count{display:inline-block;min-width:22px;padding:1px 7px;border-radius:11px;background:var(--accent);color:var(--bg);font-weight:650;text-align:center}
+.poll{max-width:420px;margin:4px 0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere;user-select:text}.poll small{color:var(--fg2);font-size:13px}
+.poll ul{list-style:none;margin:8px 0;padding:0;display:grid;gap:10px}.poll .a{display:flex;justify-content:space-between;gap:12px}.poll .a .n{font-variant-numeric:tabular-nums}.poll .most .a{font-weight:650}
+.poll .bar{height:6px;margin:4px 0 2px;border-radius:3px;background:var(--bg2);overflow:hidden}.poll .bar i{display:block;height:100%;border-radius:3px;background:var(--fg2)}.poll .most .bar i{background:var(--accent)}

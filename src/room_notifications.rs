@@ -76,33 +76,35 @@ pub fn steps(rules: &Ruleset, room_id: &RoomId, wanted: RoomNotifications) -> Ve
         .override_
         .iter()
         .filter(own)
-        .map(|rule| (RuleKind::Override, rule.rule_id.clone()))
+        .map(|rule| (RuleKind::Override, rule.rule_id.clone(), rule.enabled))
         .chain(
             rules
                 .room
                 .iter()
                 .filter(|rule| rule.rule_id == *room_id)
-                .map(|rule| (RuleKind::Room, rule.rule_id.to_string())),
+                .map(|rule| (RuleKind::Room, rule.rule_id.to_string(), rule.enabled)),
         )
         .chain(
             rules
                 .underride
                 .iter()
                 .filter(own)
-                .map(|rule| (RuleKind::Underride, rule.rule_id.clone())),
+                .map(|rule| (RuleKind::Underride, rule.rule_id.clone(), rule.enabled)),
         );
-    // A rule that is replaced goes first: a disabled one would stay disabled.
-    // The others go last, so that a failure in between leaves a rule.
+    // The new rule takes the place of an enabled one with the same id. A disabled
+    // one has to go first, or the new one would be disabled too. The others go
+    // last, so that a failure in between leaves a rule.
     let kind = match wanted {
         RoomNotifications::Mute => Some(RuleKind::Override),
         RoomNotifications::All | RoomNotifications::Mentions => Some(RuleKind::Room),
         RoomNotifications::Default => None,
     };
     let (replaced, others): (Vec<_>, Vec<_>) =
-        old.partition(|(of, id)| Some(of) == kind.as_ref() && id == room_id.as_str());
-    let delete = |(kind, id)| Step::Delete(kind, id);
+        old.partition(|(of, id, _)| Some(of) == kind.as_ref() && id == room_id.as_str());
+    let delete = |(kind, id, _)| Step::Delete(kind, id);
     replaced
         .into_iter()
+        .filter(|(_, _, enabled)| !enabled)
         .map(delete)
         .chain(new_rule(room_id.to_owned(), wanted).map(Step::Set))
         .chain(others.into_iter().map(delete))
@@ -203,6 +205,13 @@ mod tests {
                 assert!(steps(&done, room, wanted).is_empty(), "{start}");
             }
         }
+    }
+
+    #[test]
+    fn a_rule_that_works_is_replaced_without_a_gap() {
+        let start = rules(&serde_json::json!({"room": [room_rule(&serde_json::json!([]))]}));
+        let all = steps(&start, room_id!("!a:b.org"), Mode::All);
+        assert!(matches!(all.as_slice(), [Step::Set(_)]), "{all:?}");
     }
 
     #[test]
