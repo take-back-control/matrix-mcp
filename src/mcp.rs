@@ -2475,7 +2475,7 @@ pub struct SearchHit {
     /// current text, which need not have the words that were found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edited: Option<bool>,
-    /// `true` if there is a correction that this device cannot read:
+    /// `true` if there is a later correction that this device cannot read:
     /// `untrusted_body` is outdated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_unreadable: Option<bool>,
@@ -2488,6 +2488,8 @@ pub struct SearchHit {
     /// The homeserver cannot have counted it.
     #[serde(skip)]
     decrypted: bool,
+    #[serde(skip)]
+    written: Written,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2603,9 +2605,8 @@ struct EncryptedSearch<T> {
     unread: usize,
     /// Messages this device has no key for.
     unreadable: usize,
-    /// Corrections whose text is no longer the current one, or whose message is
-    /// deleted. The homeserver may have found them.
-    outdated: HashSet<String>,
+    /// The homeserver may have found texts that are no longer the current ones.
+    corrections: Corrections,
 }
 
 impl<T> EncryptedSearch<T> {
@@ -2688,38 +2689,108 @@ fn has_words(event: &serde_json::Value, words: &[String]) -> bool {
     !words.is_empty() && words.iter().all(|word| text.contains(word))
 }
 
-/// The corrections in `read` of messages in `deleted`, and those with a later one
-/// by the same sender.
-fn outdated(read: &[ReadEvent], deleted: &HashSet<String>) -> HashSet<String> {
-    let mut latest = HashMap::new();
-    let mut found = HashSet::new();
-    for event in read {
-        let (Some(id), Some(replaces)) = (&event.event_id, &event.replaces) else {
-            continue;
-        };
-        if deleted.contains(replaces) {
-            found.insert(id.clone());
-        } else if event.status != "unable_to_decrypt" {
-            let this = (event.origin_server_ts, id);
-            let kept = latest.entry((replaces, &event.sender)).or_insert(this);
-            if this != *kept {
-                found.insert(this.min(*kept).1.clone());
-                *kept = this.max(*kept);
+/// When a text was written, and by which event: of two corrections the greater counts.
+type Written = (Option<u64>, String);
+
+/// What the messages of encrypted rooms say about each other's current text.
+#[derive(Default)]
+struct Corrections {
+    /// Messages that were deleted, perhaps without their corrections.
+    deleted: HashSet<String>,
+    /// The latest correction of a message by one sender.
+    readable: HashMap<(String, String), Written>,
+    /// ... and the latest that this device has no key for.
+    unreadable: HashMap<(String, String), Written>,
+}
+
+impl Corrections {
+    fn of(read: &[ReadEvent]) -> Self {
+        let mut found = Self::default();
+        for event in read {
+            let Some(id) = &event.event_id else { continue };
+            let unsigned = event.event.as_ref().map(|raw| &raw["unsigned"]);
+            if unsigned.is_some_and(|unsigned| unsigned.get("redacted_because").is_some()) {
+                found.deleted.insert(id.clone());
             }
+            let Some(replaces) = &event.replaces else {
+                continue;
+            };
+            let list = if event.status == "unable_to_decrypt" {
+                &mut found.unreadable
+            } else {
+                &mut found.readable
+            };
+            let by = event.sender.clone().unwrap_or_default();
+            let latest = list.entry((replaces.clone(), by)).or_default();
+            *latest = std::mem::take(latest).max((event.origin_server_ts, id.clone()));
         }
+        found
     }
-    found
+
+    fn extend(&mut self, other: Self) {
+        self.deleted.extend(other.deleted);
+        self.readable.extend(other.readable);
+        self.unreadable.extend(other.unreadable);
+    }
+
+    fn has_later(
+        list: &HashMap<(String, String), Written>,
+        text: &Shown<'_>,
+        written: &Written,
+    ) -> bool {
+        let id = text.replaces.or(text.id).unwrap_or_default().to_owned();
+        list.get(&(id, text.sender.unwrap_or_default().to_owned()))
+            .is_some_and(|later| later > written)
+    }
+
+    /// Whether `text`, `written` then, is no longer the current one. The current one is
+    /// among the messages that were read.
+    fn is_outdated(&self, text: &Shown<'_>, written: &Written) -> bool {
+        text.replaces.is_some_and(|id| self.deleted.contains(id))
+            || Self::has_later(&self.readable, text, written)
+    }
+
+    /// Whether there is a later correction that this device has no key for.
+    fn is_unsure(&self, text: &Shown<'_>, written: &Written) -> bool {
+        Self::has_later(&self.unreadable, text, written)
+    }
+}
+
+/// When the text that is shown for `event` was written: for a corrected message,
+/// that of its correction. Any correction is later than an original.
+fn written(event: Option<&serde_json::Value>, text: &Shown<'_>) -> Written {
+    if text.replaces.is_some() {
+        return (text.at, text.id.unwrap_or_default().to_owned());
+    }
+    let edit = event
+        .filter(|event| latest_edit(event).is_some())
+        .and_then(|event| event.pointer("/unsigned/m.relations/m.replace"));
+    edit.map_or_else(Written::default, |edit| {
+        let id = edit["event_id"].as_str().unwrap_or_default();
+        (edit["origin_server_ts"].as_u64(), id.to_owned())
+    })
+}
+
+fn shown_event(event: &ReadEvent) -> Shown<'_> {
+    Shown {
+        id: event.event_id.as_deref(),
+        replaces: event.replaces.as_deref(),
+        edited: event.edited,
+        sender: event.sender.as_deref(),
+        at: event.origin_server_ts,
+        readable: event.status != "unable_to_decrypt",
+    }
 }
 
 /// The hits in the newest messages of `room`, whether it can have older ones, how
-/// many this device has no key for, and the [`outdated`] corrections. `None` if it
-/// did not answer by `until`.
+/// many this device has no key for, and the corrections. `None` if it did not
+/// answer by `until`.
 async fn search_one_encrypted(
     room: Room,
     words: Arc<[String]>,
     pages: usize,
     until: tokio::time::Instant,
-) -> Option<(Vec<SearchHit>, bool, usize, HashSet<String>)> {
+) -> Option<(Vec<SearchHit>, bool, usize, Corrections)> {
     let (mut read, mut from) = (Vec::new(), None);
     let mut older = true;
     for page in 0..pages {
@@ -2741,44 +2812,29 @@ async fn search_one_encrypted(
             break;
         }
     }
-    let is_dark = |event: &ReadEvent| event.status == "unable_to_decrypt";
-    let unreadable = read.iter().filter(|event| is_dark(event)).count();
-    // Some apps delete a message without its corrections.
-    let deleted: HashSet<String> = read
-        .iter()
-        .filter(|event| {
-            let unsigned = event.event.as_ref().map(|raw| &raw["unsigned"]);
-            unsigned.is_some_and(|unsigned| unsigned.get("redacted_because").is_some())
-        })
-        .filter_map(|event| event.event_id.clone())
-        .collect();
-    let outdated = outdated(&read, &deleted);
+    let unreadable = read.iter().filter(|event| !shown_event(event).readable);
+    let unreadable = unreadable.count();
+    // Before the comparison: an outdated text alone looks like the current one.
+    let corrections = Corrections::of(&read);
     read.retain(|event| {
-        let of = event.replaces.as_ref();
-        of.is_none_or(|replaces| !deleted.contains(replaces))
+        let text = shown_event(event);
+        !corrections.is_outdated(&text, &written(event.event.as_ref(), &text))
     });
-    // Before the comparison: an outdated correction alone looks like the current text.
-    let hits = without_corrections(read, |event| Shown {
-        id: event.event_id.as_deref(),
-        replaces: event.replaces.as_deref(),
-        edited: event.edited,
-        sender: event.sender.as_deref(),
-        at: event.origin_server_ts,
-        readable: !is_dark(event),
-    })
-    .into_iter()
-    .filter(|event| {
-        event
-            .event
-            .as_ref()
-            .is_some_and(|raw| has_words(raw, &words))
-    })
-    .map(|event| encrypted_hit(event, &room))
-    .collect();
-    Some((hits, older, unreadable, outdated))
+    let hits = without_corrections(read, shown_event)
+        .into_iter()
+        .filter(|event| {
+            event
+                .event
+                .as_ref()
+                .is_some_and(|raw| has_words(raw, &words))
+        })
+        .map(|event| encrypted_hit(event, &room))
+        .collect();
+    Some((hits, older, unreadable, corrections))
 }
 
 fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
+    let written = written(event.event.as_ref(), &shown_event(&event));
     let mut untrusted_body = event.untrusted_body;
     if let Some(text) = &mut untrusted_body {
         without_ids(text);
@@ -2786,6 +2842,7 @@ fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
     }
     let room_name = room.cached_display_name().map(|name| name.to_string());
     SearchHit {
+        written,
         event_id: event.event_id,
         room_id: room.room_id().to_string(),
         sender: event.sender,
@@ -2822,7 +2879,7 @@ async fn search_encrypted(
         hits: Vec::new(),
         older: 0,
         unreadable: 0,
-        outdated: HashSet::new(),
+        corrections: Corrections::default(),
     };
     rooms.sort_by_key(|room| std::cmp::Reverse(previewed(room).at));
     rooms.truncate(ENCRYPTED_ROOMS);
@@ -2832,14 +2889,14 @@ async fn search_encrypted(
         .map(|room| search_one_encrypted(room, Arc::clone(&words), pages, until))
         .buffer_unordered(ENCRYPTED_AT_ONCE);
     while let Some(answer) = asked.next().await {
-        let Some((hits, older, unreadable, outdated)) = answer else {
+        let Some((hits, older, unreadable, corrections)) = answer else {
             continue;
         };
         found.hits.extend(hits);
         found.unread -= 1;
         found.older += usize::from(older);
         found.unreadable += unreadable;
-        found.outdated.extend(outdated);
+        found.corrections.extend(corrections);
     }
     drop(asked);
     found
@@ -8559,7 +8616,7 @@ impl MatrixMcpService {
                         .and_then(|room| room.cached_display_name())
                         .map(|name| name.to_string());
 
-                    SearchHit {
+                    let mut hit = SearchHit {
                         event_id,
                         room_id: room_id_str,
                         sender,
@@ -8572,7 +8629,10 @@ impl MatrixMcpService {
                         suspicious: suspicious || any_suspicious([room_name.as_deref()]).is_some(),
                         room_name,
                         decrypted: false,
-                    }
+                        written: Written::default(),
+                    };
+                    hit.written = written(Some(&raw_val), &shown_hit(&hit));
+                    hit
                 })
                 .collect();
 
@@ -8589,8 +8649,13 @@ impl MatrixMcpService {
             // The homeserver counted these, and not the message that is shown instead.
             let corrected: HashSet<_> =
                 hits.iter().filter_map(|hit| hit.replaces.clone()).collect();
-            let is_outdated = |id: &String| encrypted.outdated.contains(id);
-            hits.retain(|hit| !hit.event_id.as_ref().is_some_and(is_outdated));
+            let corrections = &encrypted.corrections;
+            hits.retain(|hit| !corrections.is_outdated(&shown_hit(hit), &hit.written));
+            for hit in hits.iter_mut().chain(&mut encrypted.hits) {
+                if corrections.is_unsure(&shown_hit(hit), &hit.written) {
+                    hit.edit_unreadable = Some(true);
+                }
+            }
             let known: HashSet<_> = hits.iter().filter_map(|hit| hit.event_id.clone()).collect();
             let is_known =
                 |hit: &SearchHit| hit.event_id.as_ref().is_some_and(|id| known.contains(id));
@@ -12183,7 +12248,7 @@ mod tests {
             older,
             unread,
             unreadable,
-            outdated: std::collections::HashSet::new(),
+            corrections: super::Corrections::default(),
         };
         assert_eq!(search(0, 0, 0, 0).note(), None);
         let all = search(1, 0, 0, 0).note().unwrap();
@@ -13008,6 +13073,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn a_search_reads_the_newest_messages_of_encrypted_rooms() {
         let hs = homeserver().await;
         let hit = serde_json::json!({
@@ -13039,6 +13105,18 @@ mod tests {
         gone["unsigned"]["redacted_because"] = serde_json::json!({"type": "m.room.redaction"});
         let left = correction("$gone:example.org", "$left", 3, "the key is 1234");
         let early = correction("$first:example.org", "$early", 4, "a key");
+        // Written before the room was encrypted, corrected after that: the text was read,
+        // or there is no key for it.
+        let base = text("$base", "the key is 5");
+        let half = correction("$far", "$half", 3, "the key is 6");
+        let mut dim = correction("$far", "$dim", 4, "");
+        dim["type"] = "m.room.encrypted".into();
+        dim["content"] = serde_json::json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgA", "session_id": "s",
+            "sender_key": "k", "device_id": "OLD", "m.relates_to": dim["content"]["m.relates_to"],
+        });
+        let mut other = correction("$hit", "$other", 9, "the lock");
+        other["sender"] = "@b:example.org".into();
         // Corrected, but without the key for that.
         let mut dark = text("$old", "the key is 1");
         dark["unsigned"]["m.relations"]["m.replace"] = serde_json::json!({
@@ -13056,6 +13134,7 @@ mod tests {
                 "count": 50, "results": [
                     {"rank": 1.0, "result": hit}, {"rank": 0.5, "result": moved},
                     {"rank": 0.4, "result": left}, {"rank": 0.3, "result": early},
+                    {"rank": 0.2, "result": base}, {"rank": 0.1, "result": half},
                 ],
             }}}),
         )
@@ -13066,12 +13145,13 @@ mod tests {
             "v3/rooms/!secret:example.org/messages",
             200,
             serde_json::json!({"start": "a", "chunk": [
-                text("$hit", "Who has the KEY?"), text("$other", "Not me"),
+                text("$hit", "Who has the KEY?"), text("$third", "Not me"),
                 // Found by the homeserver already.
                 hit,
                 // Corrected twice: the first correction is outdated.
                 correction("$first:example.org", "$late", 5, "the lock"),
-                early, dark, stays, moved, gone, left,
+                early, dark, stays, other, half, dim, base,
+                correction("$base", "$lock", 7, "the lock"), moved, gone, left,
                 {
                     "type": "m.room.encrypted", "event_id": "$dark",
                     "room_id": "!secret:example.org", "sender": "@a:example.org",
@@ -13099,15 +13179,16 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["$open", "$hit", "$old", "$stays:example.org"],
+            ["$open", "$half", "$hit", "$old", "$stays:example.org"],
             "{found}"
         );
-        assert_eq!(found["results"][2]["edit_unreadable"], true);
-        // Three of the 50 are outdated, and one message takes the place of its correction.
-        assert_eq!(found["total"], 48);
+        let unsure = |hit: usize| found["results"][hit]["edit_unreadable"] == true;
+        assert_eq!([0, 1, 2, 3].map(unsure), [false, true, false, true]);
+        // Of the 50, three are outdated, and one message takes the place of its correction.
+        assert_eq!(found["total"], 47);
         let note = found["note"].as_str().unwrap();
         assert!(
-            note.starts_with("1 room is") && note.contains("1 message that"),
+            note.starts_with("1 room is") && note.contains("2 messages that"),
             "{note}"
         );
         // Both kinds of rooms get a place in a short answer.
