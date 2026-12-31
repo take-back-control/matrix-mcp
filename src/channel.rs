@@ -1731,13 +1731,18 @@ async fn resolve_reply(
     let Ok(event_id) = target.parse::<matrix_sdk::ruma::OwnedEventId>() else {
         return ReplyRef::unresolved(target);
     };
-    let Ok(fetched) = room.event(&event_id, None).await else {
+    // What this device received counts before what the homeserver answers now.
+    let Ok(fetched) = room.load_or_fetch_event(&event_id, None).await else {
         // Not in the timeline we can see, redacted, or undecryptable. All
         // three are "we cannot say", and the session is told that rather than
         // told nothing.
         debug!(room = %room.room_id(), event = %target, "channel: could not resolve a reply target");
         return ReplyRef::unresolved(target);
     };
+    if room.encryption_state().is_encrypted() && !crate::mcp::was_encrypted(&fetched) {
+        // Anybody on the way can have written it, and the reply would vouch for it.
+        return ReplyRef::unresolved(target);
+    }
     let mut decoded = crate::mcp::read_events_from_chunk(vec![fetched]);
     let Some(read) = decoded.pop() else {
         return ReplyRef::unresolved(target);
@@ -2073,20 +2078,20 @@ const TARGET_TIME: Duration = Duration::from_secs(5);
 /// What a correction in clear can be, by the message that it names.
 #[derive(Debug, PartialEq, Eq)]
 enum InClear {
-    /// That message was sent in clear as well.
+    /// The room has no encryption.
     Allowed,
     /// It was encrypted, so anybody on the way can have written the correction.
     Forged,
-    /// It could not be read. The text goes out as a message of its own: the homeserver
-    /// can add such a one anyway, and it withdraws nothing.
+    /// It is not known to have been encrypted. The text goes out as a message of its
+    /// own: the homeserver can add such a one anyway, and it withdraws nothing.
     Unknown,
 }
 
 fn in_clear(target: Option<&matrix_sdk::deserialized_responses::TimelineEvent>) -> InClear {
     match target {
-        None => InClear::Unknown,
         Some(target) if crate::mcp::was_encrypted(target) => InClear::Forged,
-        Some(_) => InClear::Allowed,
+        // Also one in clear: the homeserver chooses its answer.
+        _ => InClear::Unknown,
     }
 }
 
@@ -2325,7 +2330,7 @@ mod tests {
             TimelineEvent::from_plaintext(raw.cast_unchecked())
         };
         assert_eq!(in_clear(None), InClear::Unknown);
-        assert_eq!(in_clear(Some(&sent("m.room.message"))), InClear::Allowed);
+        assert_eq!(in_clear(Some(&sent("m.room.message"))), InClear::Unknown);
         // Deleted since, so there is nothing left to decrypt.
         assert_eq!(in_clear(Some(&sent("m.room.encrypted"))), InClear::Forged);
     }
