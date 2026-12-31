@@ -621,6 +621,17 @@ async fn details_arrived(room: &matrix_sdk::Room) {
     let _ = tokio::time::timeout(Duration::from_secs(3), arrived).await;
 }
 
+/// Waits until a change just made came back with the sync, for two seconds at
+/// most: `room_info` right after it would still give the old value.
+async fn change_arrived(is_here: impl Fn() -> bool + Send + Sync) {
+    let arrived = async {
+        while !is_here() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), arrived).await;
+}
+
 /// Reject message bodies that exceed [`MAX_TEXT_MESSAGE_BODY_BYTES`].
 fn validate_text_message_body(body: &str) -> Result<(), ErrorData> {
     if body.trim().is_empty() {
@@ -1272,6 +1283,9 @@ pub struct ReadRecentMessagesResult {
     pub end_token: Option<String>,
     /// Echo of the direction used for this page.
     pub direction: ReadMessagesDirection,
+    /// How many of these events this device has no key for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2448,7 +2462,7 @@ pub struct SearchHit {
     pub sender: Option<String>,
     pub origin_server_ts: Option<u64>,
     /// Homeserver-computed relevance score; higher means closer match.
-    /// `null` when the homeserver did not return a rank.
+    /// `null` when the homeserver did not return a rank, and in encrypted rooms.
     pub rank: Option<f64>,
     /// The current text wrapped in a `<matrix:message trust="external">…
     /// </matrix:message>` delimiter with common prompt-injection
@@ -2475,7 +2489,7 @@ pub struct SearchMessagesResult {
     /// Homeserver-reported approximate total number of matching events.
     /// Falls back to `results.len()` when the homeserver omits the count.
     pub total: u64,
-    /// Present when rooms of the search are encrypted.
+    /// Present when rooms of the search are encrypted: what was not searched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -2505,9 +2519,13 @@ fn not_in_room(
     })
 }
 
-/// The rooms that a search over `only` or all joined rooms could not read. The
-/// client may not know yet whether a room is encrypted, so it asks then.
-async fn left_out(client: &matrix_sdk::Client, only: Option<&str>) -> Option<String> {
+/// The encrypted rooms of a search over `only` or all joined rooms, and what
+/// is not certain about them. The client may not know yet whether a room is
+/// encrypted, so it asks then.
+async fn encrypted_rooms(
+    client: &matrix_sdk::Client,
+    only: Option<&str>,
+) -> (Vec<Room>, Option<String>) {
     use futures::StreamExt as _;
     let rooms: Vec<Room> = client
         .joined_rooms()
@@ -2517,9 +2535,10 @@ async fn left_out(client: &matrix_sdk::Client, only: Option<&str>) -> Option<Str
     if let Some(id) = only
         && rooms.is_empty()
     {
-        return Some(format!(
+        let note = format!(
             "You are not in {id} now. If it was encrypted, its messages were not searched."
-        ));
+        );
+        return (rooms, Some(note));
     }
     // Asks the homeserver about each room it has not told about yet. The hits
     // must not wait long for a note.
@@ -2531,41 +2550,263 @@ async fn left_out(client: &matrix_sdk::Client, only: Option<&str>) -> Option<Str
     let all = tokio::time::timeout(Duration::from_secs(3), ask).await == Ok(0);
     // The client keeps what it was told in time.
     let encrypted = rooms
-        .iter()
+        .into_iter()
         .filter(|room| room.encryption_state().is_encrypted())
-        .count();
-    if !all && encrypted == 0 {
-        let which = if only.is_some() {
-            "this room is encrypted. If it is, its messages were"
-        } else {
-            "some rooms are encrypted. If they are, their messages were"
-        };
-        return Some(format!(
+        .collect();
+    let which = if only.is_some() {
+        "this room is encrypted. If it is, its messages were"
+    } else {
+        "some rooms are encrypted. If they are, their messages were"
+    };
+    let note = (!all).then(|| {
+        format!(
             "The homeserver did not say whether {which} not searched. Page \
              `read_recent_messages` to look there."
-        ));
-    }
-    if !all {
-        return Some(format!(
-            "{encrypted} or more rooms are encrypted, and messages there were not searched; the \
-             homeserver did not say it for every room. Page `read_recent_messages` to look there."
-        ));
-    }
-    not_searched(encrypted)
+        )
+    });
+    (encrypted, note)
 }
 
-/// An empty result reads like "nobody wrote that", but the homeserver cannot
-/// search what it cannot read.
-fn not_searched(encrypted_rooms: usize) -> Option<String> {
-    let rooms = match encrypted_rooms {
-        0 => return None,
-        1 => "1 room is".to_owned(),
-        many => format!("{many} rooms are"),
+/// The homeserver cannot search what it cannot read, so [`search_encrypted`]
+/// reads the newest messages of encrypted rooms: this many at once, ...
+const ENCRYPTED_PAGE: u32 = 100;
+/// ... so often in each of all rooms, or in the only one, ...
+const ENCRYPTED_PAGES: usize = 2;
+const ENCRYPTED_PAGES_OF_ONE: usize = 10;
+/// ... in the rooms with the newest messages, so many of them at once ...
+const ENCRYPTED_ROOMS: usize = 50;
+const ENCRYPTED_AT_ONCE: usize = 8;
+/// ... and for this long.
+const ENCRYPTED_TIME: Duration = Duration::from_secs(8);
+
+/// What a search found in the encrypted rooms, and what it left out.
+struct EncryptedSearch<T> {
+    /// Newest first.
+    hits: Vec<T>,
+    rooms: usize,
+    /// How many of the newest messages of a room were read at most.
+    depth: usize,
+    /// Rooms that can have older messages than those.
+    older: usize,
+    /// Rooms that did not answer in time, or were too many.
+    unread: usize,
+    /// Messages this device has no key for.
+    unreadable: usize,
+}
+
+impl<T> EncryptedSearch<T> {
+    /// An empty result reads like "nobody wrote that".
+    fn note(&self) -> Option<String> {
+        let rooms = match self.rooms {
+            0 => return None,
+            1 => "1 room is".to_owned(),
+            many => format!("{many} rooms are"),
+        };
+        let mut left_out = Vec::new();
+        let in_rooms = |count: usize| match count {
+            1 => "1 room".to_owned(),
+            many => format!("{many} rooms"),
+        };
+        if self.older > 0 {
+            left_out.push(format!(
+                "older messages, if there are any, in {} (`read_recent_messages` pages back to \
+                 them)",
+                in_rooms(self.older)
+            ));
+        }
+        if self.unread > 0 {
+            left_out.push(format!(
+                "{}, which did not answer in time{}",
+                in_rooms(self.unread),
+                if self.rooms > 1 {
+                    " or were too many (give `room_id`)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if self.unreadable > 0 {
+            left_out.push(format!(
+                "{} that this device has no key for (`verify_status`, `request_room_keys`)",
+                match self.unreadable {
+                    1 => "1 message".to_owned(),
+                    many => format!("{many} messages"),
+                }
+            ));
+        }
+        let left_out = if left_out.is_empty() {
+            String::new()
+        } else {
+            format!(" Not searched: {}.", left_out.join("; "))
+        };
+        Some(format!(
+            "{rooms} encrypted. The homeserver cannot search there, so up to {} of the newest \
+             messages of each were read for the words.{left_out}",
+            self.depth
+        ))
+    }
+}
+
+/// The words of a query, as [`has_words`] takes them.
+fn query_words(query: &str) -> Vec<String> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() {
+        // Only signs, such as an emoji: then these are meant.
+        return query.split_whitespace().map(str::to_lowercase).collect();
+    }
+    words
+}
+
+/// Whether the current text of a message has all `words`, also within others.
+fn has_words(event: &serde_json::Value, words: &[String]) -> bool {
+    let text = latest_edit(event)
+        .and_then(|edit| message_text(event, edit))
+        .or_else(|| message_text(event, &event["content"]))
+        .unwrap_or_default()
+        .to_lowercase();
+    !words.is_empty() && words.iter().all(|word| text.contains(word))
+}
+
+/// The hits in the newest messages of `room`, whether it can have older ones, and
+/// how many this device has no key for. `None` if it did not answer by `until`.
+async fn search_one_encrypted(
+    room: Room,
+    words: Arc<[String]>,
+    pages: usize,
+    until: tokio::time::Instant,
+) -> Option<(Vec<SearchHit>, bool, usize)> {
+    let (mut read, mut from) = (Vec::new(), None);
+    let mut older = true;
+    for page in 0..pages {
+        let mut opts = MessagesOptions::new(Direction::Backward);
+        opts.limit = ENCRYPTED_PAGE.into();
+        opts.from.clone_from(&from);
+        opts.filter.not_types = NOT_WRITTEN.map(str::to_owned).to_vec();
+        let Ok(Ok(messages)) = tokio::time::timeout_at(until, room.messages(opts)).await else {
+            if page == 0 {
+                return None;
+            }
+            // What the pages before had still counts.
+            break;
+        };
+        read.extend(read_events_from_chunk(messages.chunk));
+        from = messages.end;
+        if from.is_none() {
+            older = false;
+            break;
+        }
+    }
+    let is_dark = |event: &ReadEvent| event.status == "unable_to_decrypt";
+    let unreadable = read.iter().filter(|event| is_dark(event)).count();
+    // Before the comparison: an outdated correction alone looks like the current text.
+    let hits = without_corrections(read, |event| Shown {
+        id: event.event_id.as_deref(),
+        replaces: event.replaces.as_deref(),
+        edited: event.edited,
+        sender: event.sender.as_deref(),
+        at: event.origin_server_ts,
+        readable: !is_dark(event),
+    })
+    .into_iter()
+    .filter(|event| {
+        event
+            .event
+            .as_ref()
+            .is_some_and(|raw| has_words(raw, &words))
+    })
+    .map(|event| encrypted_hit(event, &room))
+    .collect();
+    Some((hits, older, unreadable))
+}
+
+fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
+    let mut untrusted_body = event.untrusted_body;
+    if let Some(text) = &mut untrusted_body {
+        without_ids(text);
+        cut_text(text);
+    }
+    let room_name = room.cached_display_name().map(|name| name.to_string());
+    SearchHit {
+        event_id: event.event_id,
+        room_id: room.room_id().to_string(),
+        sender: event.sender,
+        origin_server_ts: event.origin_server_ts,
+        rank: None,
+        replaces: event.replaces,
+        untrusted_body,
+        edited: event.edited,
+        suspicious: event.suspicious || any_suspicious([room_name.as_deref()]).is_some(),
+        room_name,
+    }
+}
+
+/// Looks for the words of `query` in the newest messages of encrypted `rooms`.
+async fn search_encrypted(
+    mut rooms: Vec<Room>,
+    query: &str,
+    only_one: bool,
+) -> EncryptedSearch<SearchHit> {
+    use futures::StreamExt as _;
+    let pages = if only_one {
+        ENCRYPTED_PAGES_OF_ONE
+    } else {
+        ENCRYPTED_PAGES
     };
-    Some(format!(
-        "{rooms} encrypted, and messages there were not searched. Page \
-         `read_recent_messages` to look for them."
-    ))
+    let mut found = EncryptedSearch {
+        rooms: rooms.len(),
+        unread: rooms.len(),
+        depth: pages * ENCRYPTED_PAGE as usize,
+        hits: Vec::new(),
+        older: 0,
+        unreadable: 0,
+    };
+    rooms.sort_by_key(|room| std::cmp::Reverse(previewed(room).at));
+    rooms.truncate(ENCRYPTED_ROOMS);
+    let words: Arc<[String]> = query_words(query).into();
+    let until = tokio::time::Instant::now() + ENCRYPTED_TIME;
+    let mut asked = futures::stream::iter(rooms)
+        .map(|room| search_one_encrypted(room, Arc::clone(&words), pages, until))
+        .buffer_unordered(ENCRYPTED_AT_ONCE);
+    while let Some(answer) = asked.next().await {
+        let Some((hits, older, unreadable)) = answer else {
+            continue;
+        };
+        found.hits.extend(hits);
+        found.unread -= 1;
+        found.older += usize::from(older);
+        found.unreadable += unreadable;
+    }
+    drop(asked);
+    found
+        .hits
+        .sort_by_key(|hit| std::cmp::Reverse(hit.origin_server_ts));
+    found
+}
+
+fn shown_hit(hit: &SearchHit) -> Shown<'_> {
+    Shown {
+        id: hit.event_id.as_deref(),
+        replaces: hit.replaces.as_deref(),
+        edited: hit.edited,
+        sender: hit.sender.as_deref(),
+        at: hit.origin_server_ts,
+        readable: true,
+    }
+}
+
+/// Leaves room in an answer of `limit` hits for those of encrypted rooms.
+fn both(mut hits: Vec<SearchHit>, encrypted: Vec<SearchHit>, limit: usize) -> Vec<SearchHit> {
+    hits.truncate(limit - encrypted.len().min(limit / 2));
+    let rest = limit - hits.len();
+    hits.extend(encrypted.into_iter().take(rest));
+    hits
 }
 
 /// How long [`newest_messages`] waits for the rooms, and how many it asks at once.
@@ -4197,7 +4438,8 @@ impl MatrixMcpService {
         description = "Read recent messages and reactions (newest first) from a Matrix room; \
                        changes of the room itself only with `room_changes`. \
                        Use the returned `end_token` as `from` to page older \
-                       encrypted history; omit `from` to start at the live end. \
+                       history; omit `from` to start at the live end. The last page can \
+                       have an `end_token` too, and the one after it is empty. \
                        A text over 4,000 characters is cut and says so. \
                        SECURITY: each event's `untrusted_body` field wraps message \
                        text in `<matrix:message trust=\"external\">` tags with \
@@ -4259,8 +4501,14 @@ impl MatrixMcpService {
                 &events,
             );
             let count = events.len();
+            let events = listed(events);
+            let unreadable = events
+                .iter()
+                .filter(|event| event.status == "unable_to_decrypt")
+                .count();
             let res = structured_result(&ReadRecentMessagesResult {
-                events: listed(events),
+                unreadable: (unreadable > 0).then_some(unreadable),
+                events,
                 start_token,
                 end_token,
                 direction: params.direction,
@@ -6194,9 +6442,10 @@ impl MatrixMcpService {
             let client = self.client_for(&ctx).await?;
             let (_, room) = resolve_room(&client, &params.room_id, "room_id")?;
             let response = room
-                .set_name(params.value)
+                .set_name(params.value.clone())
                 .await
                 .map_err(|e| upstream::failed("set_name", e))?;
+            change_arrived(|| room.name().unwrap_or_default() == params.value).await;
             structured_result(&SetRoomTextResult {
                 event_id: response.event_id.to_string(),
             })
@@ -6352,6 +6601,7 @@ impl MatrixMcpService {
                 .set_room_topic(&params.value)
                 .await
                 .map_err(|e| upstream::failed("set_room_topic", e))?;
+            change_arrived(|| room.topic().unwrap_or_default() == params.value).await;
             structured_result(&SetRoomTextResult {
                 event_id: response.event_id.to_string(),
             })
@@ -7251,7 +7501,7 @@ impl MatrixMcpService {
 
     /// Pin a message in a Matrix room.
     #[tool(
-        description = "Pin a message in a Matrix room (append to m.room.pinned_events). Needs the power level of the room for this, usually 50.",
+        description = "Pin a message in a Matrix room (append to m.room.pinned_events). Needs the right to do so in this room, usually a power level of 50; `room_info` gives yours (`my_power_level`).",
         annotations(
             title = "Pin message",
             read_only_hint = false,
@@ -8136,8 +8386,9 @@ impl MatrixMcpService {
     #[tool(
         description = "Search Matrix room history by full-text query. \
                        Scope to one room with room_id or search across all joined rooms. \
-                       Encrypted messages are not searchable; `note` says how many rooms \
-                       that leaves out. \
+                       The homeserver cannot search encrypted rooms; of those the newest \
+                       messages are read here, more of them with room_id, and `note` says \
+                       what that leaves out. \
                        A text over 4,000 characters is cut and says so; `read_message` has all of it. \
                        SECURITY: each hit's `untrusted_body` field wraps message text \
                        in `<matrix:message trust=\"external\">` tags with \
@@ -8266,23 +8517,27 @@ impl MatrixMcpService {
                 .collect();
 
             let found = hits.len();
-            let hits = without_corrections(hits, |hit| Shown {
-                id: hit.event_id.as_deref(),
-                replaces: hit.replaces.as_deref(),
-                edited: hit.edited,
-                sender: hit.sender.as_deref(),
-                at: hit.origin_server_ts,
-                readable: true,
-            });
+            let hits = without_corrections(hits, shown_hit);
             let count = hits.len();
             let total = server_total.map_or(count as u64, |total| {
                 total.saturating_sub((found - count) as u64)
             });
-            let note = left_out(&client, params.room_id.as_deref()).await;
+            let only = params.room_id.as_deref();
+            let (rooms, unsure) = encrypted_rooms(&client, only).await;
+            let mut encrypted = search_encrypted(rooms, &params.query, only.is_some()).await;
+            // The homeserver finds what was written there without encryption.
+            let known: HashSet<_> = hits.iter().filter_map(|hit| hit.event_id.clone()).collect();
+            encrypted
+                .hits
+                .retain(|hit| hit.event_id.as_ref().is_none_or(|id| !known.contains(id)));
+            let notes: Vec<String> = encrypted.note().into_iter().chain(unsure).collect();
+            let total = total + encrypted.hits.len() as u64;
+            let results = both(hits, encrypted.hits, limit);
+            let count = results.len();
             let res = structured_result(&SearchMessagesResult {
-                results: hits,
+                results,
                 total,
-                note,
+                note: (!notes.is_empty()).then(|| notes.join(" ")),
             });
             Ok::<_, ErrorData>((res, count))
         }
@@ -8371,7 +8626,7 @@ impl MatrixMcpService {
     /// Leave a Matrix room. Idempotent at the spec level — leaving
     /// a room you're not in is a homeserver-decided 200-or-error.
     #[tool(
-        description = "Leave a Matrix room.",
+        description = "Leave a Matrix room. Coming back to a private one needs a new invite.",
         annotations(
             title = "Leave room",
             read_only_hint = false,
@@ -11839,9 +12094,42 @@ mod tests {
 
     #[test]
     fn a_search_says_how_many_rooms_it_left_out() {
-        assert_eq!(super::not_searched(0), None);
-        assert!(super::not_searched(1).unwrap().starts_with("1 room is"));
-        assert!(super::not_searched(3).unwrap().starts_with("3 rooms are"));
+        let search = |rooms, older, unread, unreadable| super::EncryptedSearch::<()> {
+            hits: Vec::new(),
+            rooms,
+            depth: 200,
+            older,
+            unread,
+            unreadable,
+        };
+        assert_eq!(search(0, 0, 0, 0).note(), None);
+        let all = search(1, 0, 0, 0).note().unwrap();
+        assert!(
+            all.starts_with("1 room is") && !all.contains("Not"),
+            "{all}"
+        );
+        let part = search(9, 2, 1, 5).note().unwrap();
+        for said in ["9 rooms are", "in 2 rooms", "; 1 room, which", "5 messages"] {
+            assert!(part.contains(said), "{said}: {part}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_search_are_looked_for_in_the_current_text() {
+        let words = super::query_words("  \"Passport\", BRING ");
+        assert_eq!(words, ["passport", "bring"]);
+        let message = |body: &str| serde_json::json!({"type": "m.room.message", "sender": "@a:b", "content": {"body": body}});
+        assert!(super::has_words(&message("Bring your passports!"), &words));
+        assert!(!super::has_words(&message("Bring your bag"), &words));
+        assert!(!super::has_words(&message("anything"), &[]));
+        assert_eq!(super::query_words("party \u{1f389}"), ["party"]);
+        let party = super::query_words("\u{1f389}");
+        assert!(super::has_words(&message("Tonight \u{1f389}!"), &party));
+        let mut corrected = message("Bring your passport");
+        corrected["unsigned"] = serde_json::json!({"m.relations": {"m.replace": {
+            "sender": "@a:b", "content": {"m.new_content": {"body": "Bring your bag"}},
+        }}});
+        assert!(!super::has_words(&corrected, &words));
     }
 
     // ---- media upload --------------------------------------------------
@@ -12634,6 +12922,87 @@ mod tests {
             let error = refused.unwrap_err();
             assert!(error.message.contains("users_search"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_search_reads_the_newest_messages_of_encrypted_rooms() {
+        let hs = homeserver().await;
+        let hit = serde_json::json!({
+            "type": "m.room.message", "event_id": "$open", "room_id": "!plain:example.org",
+            "sender": "@a:example.org", "origin_server_ts": 1, "content": {"body": "the key"},
+        });
+        answer(
+            &hs,
+            "POST",
+            "v3/search",
+            200,
+            serde_json::json!({"search_categories": {"room_events": {
+                "count": 1, "results": [{"rank": 1.0, "result": hit}],
+            }}}),
+        )
+        .await;
+        let text = |id: &str, body: &str| {
+            serde_json::json!({
+                "type": "m.room.message", "event_id": id, "room_id": "!secret:example.org",
+                "sender": "@a:example.org", "origin_server_ts": 2, "content": {"body": body},
+            })
+        };
+        let correction = |id: &str, at: u32, body: &str| {
+            serde_json::json!({
+                "type": "m.room.message", "event_id": id, "room_id": "!secret:example.org",
+                "sender": "@a:example.org", "origin_server_ts": at, "content": {
+                    "body": format!("* {body}"), "m.new_content": {"body": body},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$first:example.org"},
+                },
+            })
+        };
+        answer(
+            &hs,
+            "GET",
+            "v3/rooms/!secret:example.org/messages",
+            200,
+            serde_json::json!({"start": "a", "chunk": [
+                text("$hit", "Who has the KEY?"), text("$other", "Not me"),
+                // Found by the homeserver already.
+                hit,
+                // Corrected twice: the first correction is outdated.
+                correction("$late", 5, "the lock"), correction("$early", 4, "a key"),
+                {
+                    "type": "m.room.encrypted", "event_id": "$dark",
+                    "room_id": "!secret:example.org", "sender": "@a:example.org",
+                    "origin_server_ts": 1, "content": {
+                        "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgA",
+                        "session_id": "s", "sender_key": "k", "device_id": "OLD",
+                    },
+                },
+            ]}),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (_clients, service) = service_on(&hs, &root, None);
+        let context = contexts(&service);
+        let identity = identity_on("DEVICE");
+        let ctx = || context(&identity, "t");
+        service.list_joined_rooms(ctx()).await.unwrap();
+        wait_for(&hs, "since=s1", 1).await;
+        let found = call!(service.search_messages, ctx(), {"query": "key"}).unwrap();
+        let ids: Vec<_> = found["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["$open", "$hit"], "{found}");
+        assert_eq!(found["total"], 2);
+        let note = found["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("1 room is") && note.contains("1 message that"),
+            "{note}"
+        );
+        // Both kinds of rooms get a place in a short answer.
+        let short = call!(service.search_messages, ctx(), {"query": "key", "limit": 1}).unwrap();
+        assert_eq!(short["results"][0]["event_id"], "$open");
+        assert_eq!(short["total"], 2);
     }
 
     #[tokio::test]

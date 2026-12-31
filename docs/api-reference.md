@@ -594,9 +594,11 @@ denylist. Fetch timeout 15 s. The body is stream-capped at
 
 Search Matrix room history using the homeserver's full-text search index
 (`POST /_matrix/client/v3/search`). Results ordered by relevance.
-Encrypted messages are not searchable, so an empty result does not mean the
-message is absent; page `read_recent_messages` instead. Long texts are cut as
-there.
+The homeserver cannot search encrypted rooms. There this server reads the newest
+messages itself and looks for all words of the query: up to 200 messages in each
+of the 50 most recently active rooms, or 1,000 with `room_id`. `note` says what
+was not searched, such as older messages or those without a key. Long texts are
+cut as in `read_recent_messages`.
 
 **Category:** read  
 **Params:**

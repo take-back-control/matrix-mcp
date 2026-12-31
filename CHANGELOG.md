@@ -14,10 +14,13 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 - The view of a conversation shows polls with their votes. Before, it left them out.
 - `get_unread_summary` shows the start of the newest message in `latest_text`.
 - `room_create_dm` says in `invite_open` that the other person has not accepted yet.
+- `search_messages` also finds words in encrypted rooms: in the newest 200 messages of each, or 1,000 with `room_id`. `note` says what was not searched.
+- `read_recent_messages` counts in `unreadable` the messages this device has no key for.
 
 ### Changed
 
 - `room_create_dm` no longer makes a second chat when the other person has already invited you to one. It names that invite instead.
+- `set_room_name` and `set_room_topic` answer when `room_info` shows the new value, after two seconds at most.
 - Lists show only the current text of a corrected message. Before, `event` had the outdated one beside it.
 - `set_account_data` names `set_room_notifications` for notifications.
 
