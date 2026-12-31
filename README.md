@@ -86,6 +86,7 @@ stores:
 | `set_audit_room` | write · destructive | Set the audit room for self-audit m.notice events. |
 | `set_presence` | write · destructive · reaches others | Set the caller's presence state (online/offline/unavailable) plus optional status message. |
 | `set_room_name` | write · destructive · reaches others | Set a Matrix room's name (m.room.name state event). |
+| `set_room_favourite` | write · additive | Mark a room as a favourite in all your Matrix apps, or take the mark away. |
 | `set_room_notifications` | write · destructive | Set what a room notifies you about: everything, mentions only, or nothing. |
 | `set_room_topic` | write · destructive · reaches others | Set a Matrix room's topic (m.room.topic state event). |
 | `unignore_user` | write · additive | Unignore a previously-ignored Matrix user. |

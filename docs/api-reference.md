@@ -449,6 +449,17 @@ End a poll that you started. This cannot be undone, and later votes do not count
 
 ---
 
+## set_room_favourite
+
+Mark a room as a favourite in all your Matrix apps, or take the mark away.
+
+**Category:** write  
+**Params:** `room_id`, and `favourite`: `true` or `false`
+
+**Returns:** `room_id` and `favourite`.
+
+---
+
 ## set_room_notifications
 
 Set what a room notifies you about, in all your Matrix apps.

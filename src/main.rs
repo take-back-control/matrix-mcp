@@ -1244,6 +1244,7 @@ mod tests {
         ("send_poll", false, false, false, true),
         ("vote_in_poll", false, true, true, true),
         ("end_poll", false, true, true, true),
+        ("set_room_favourite", false, false, true, false),
         ("set_room_notifications", false, true, true, false),
         ("send_text_message", false, false, false, true),
         ("message_edit", false, true, false, true),
