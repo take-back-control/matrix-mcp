@@ -26,7 +26,8 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 
 ### Fixed
 
-- A message written before its room was encrypted shows the text of a later correction, in `read_message`, `read_recent_messages`, `read_thread` and `search_messages`. It showed the old text.
+- Security: a homeserver could show a text of its own as the correction of an encrypted message. A correction counts only if it was encrypted too.
+- A message written before its room was encrypted shows the text of a later correction in every tool that reads messages. It showed the old text. `edit_unreadable` also says when that could not be checked.
 - `search_messages` no longer finds the corrections of a deleted message.
 - `admin_get_power_levels` says which level each action needs, in `needed`.
 
