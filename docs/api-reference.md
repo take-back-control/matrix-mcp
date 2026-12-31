@@ -424,7 +424,8 @@ there are none.
 }
 ```
 
-`unencrypted` is `true` when the poll came without encryption in an encrypted room.
+`unencrypted` is `true` when this question and these answers came without encryption in
+an encrypted room. After an encrypted correction they did not.
 
 ---
 
@@ -575,8 +576,8 @@ any media I/O.
 }
 ```
 
-`unencrypted` is `true` when the message came without encryption in an encrypted room:
-the homeserver can have put the file there.
+`unencrypted` is `true` when the file, or the message with it, came without encryption in
+an encrypted room: the homeserver can have put the file there.
 
 For a PNG, JPEG, GIF or WebP picture, recognised by its first bytes, `content`
 holds an image block and a short text with name, type and size instead of a copy

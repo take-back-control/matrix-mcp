@@ -36,12 +36,12 @@ function pollText(content) {
   if (!start || !Array.isArray(start.answers)) return undefined;
   return [text(start.question), ...start.answers.slice(0, 20).filter(Boolean).map((a) => "- " + text(a))].join("\n");
 }
-/** Fetches the votes of the newest polls. Without them a poll is shown as its text. */
+/** Fetches the votes of the newest polls. Without them a poll is shown as its text, also when they come with a question in clear that is not the one in the list. */
 async function loadPolls() {
   const events = state.events, room_id = state.room?.room_id || state.input.room_id;
   const polls = events.filter((e) => isPoll(e) && textOf(e) !== null).sort((a, b) => (b.origin_server_ts || 0) - (a.origin_server_ts || 0)).slice(0, 5);
   if (!polls.length || !room_id || !host.canCallTools) return;
-  await Promise.all(polls.map(async (e) => { try { e.poll = await callTool("read_poll", { room_id, event_id: e.event_id }); } catch { /* The text stays. */ } }));
+  await Promise.all(polls.map(async (e) => { try { const poll = await callTool("read_poll", { room_id, event_id: e.event_id }); if (!poll.unencrypted || isClear(e)) e.poll = poll; } catch { /* The text stays. */ } }));
   if (state.events === events && state.mode === "chat") draw();
 }
 /** Turns raw events into messages: edits replace the text, reactions are counted. */
