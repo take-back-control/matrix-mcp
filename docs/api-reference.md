@@ -127,8 +127,9 @@ escaped. `suspicious` is true when the body looks like a prompt injection.
 For a message its sender corrected, `untrusted_body` has the current text and
 `edited` is `true`. Only `read_message` still has the first text, in `event`. The correction itself is
 an event of its own, with the id of that message in `replaces`.
-`unencrypted` is `true` when a text came without encryption although the room is
-encrypted: the homeserver can have written it in the name of `sender`.
+`unencrypted` is `true` when a message came without encryption although the room is
+encrypted: the homeserver can have written it in the name of `sender`. Of a message with
+`edited` that is only true of `event`, as only an encrypted correction counts there.
 
 ---
 
@@ -423,6 +424,8 @@ there are none.
 }
 ```
 
+`unencrypted` is `true` when the poll came without encryption in an encrypted room.
+
 ---
 
 ## vote_in_poll
@@ -571,6 +574,9 @@ any media I/O.
   "filename": "screenshot.png"
 }
 ```
+
+`unencrypted` is `true` when the message came without encryption in an encrypted room:
+the homeserver can have put the file there.
 
 For a PNG, JPEG, GIF or WebP picture, recognised by its first bytes, `content`
 holds an image block and a short text with name, type and size instead of a copy

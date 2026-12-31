@@ -92,12 +92,12 @@ function pollBox(poll, edited) {
     h("small", {}, facts.filter(Boolean).join(" · ")));
 }
 /** Under a message whose encrypted room says nothing about who wrote it. */
-const inClear = (e) => e.unencrypted && h("div", { class: "in" }, "Not encrypted, so the server could have written this.");
+const isClear = (e) => e.unencrypted && !e.edited, inClear = (e) => isClear(e) && h("div", { class: "in" }, "Not encrypted, so the server could have written this.");
 function bubble(m, first) {
   const name = local(m.e.sender), threads = m.e.thread_event_count;
   return h("article", { class: "c" + (first ? " first" : "") }, h("div", {}, first && h("div", { class: "av", "aria-hidden": "true" }, initial(name))),
     h("div", { style: { "min-width": "0" } }, first && h("div", { class: "who" }, h("b", {}, name), h("small", {}, home(m.e.sender)), h("time", {}, timeOf(m.e.origin_server_ts))),
-      m.reply && h("div", { class: "re" }, (m.reply.e.sender || "Unknown sender") + ": " + flat(m.reply.text || m.reply.off || "")),
+      m.reply && h("div", { class: "re" }, (isClear(m.reply.e) ? "Not encrypted, " : "") + (m.reply.e.sender || "Unknown sender") + ": " + flat(m.reply.text || m.reply.off || "")),
       m.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
       m.poll && !m.off ? pollBox(m.poll, m.edited) : h("div", { class: "say" + (m.off ? " off" : "") }, m.off || (m.kind ? `${m.kind}: ${m.text}` : m.emote ? `${name} ${m.text}` : m.text), m.edited && h("span", { class: "muted" }, " (edited)")),
       !m.off && inClear(m.e),

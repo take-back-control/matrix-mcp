@@ -28,7 +28,7 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 ### Fixed
 
 - Security: a homeserver could show a text of its own as the correction of an encrypted message. In an encrypted room, what comes without encryption now corrects nothing, is no vote and is not quoted in the channel. A correction like that is shown as a message of its own, with `status` `plaintext`.
-- Every tool that reads messages, and `search_messages`, marks with `unencrypted` (`list_threads_in_room`: `root_unencrypted`), and `get_unread_summary` and `list_recent_activity` with `latest_unencrypted`, what came without encryption in an encrypted room. The channel marks it with `unencrypted="true"`, and the chat view says so under the message.
+- Every tool that reads messages, and `search_messages`, marks with `unencrypted` (`list_threads_in_room`: `root_unencrypted`), and `get_unread_summary` and `list_recent_activity` with `latest_unencrypted`, what came without encryption in an encrypted room. `read_poll` and `download_attachment` have it too. The channel marks it with `unencrypted="true"`, and the chat view says so under the message. `message_forward` refuses such a message unless `even_unencrypted` is set.
 - `list_threads_in_room` says in `root_status` whether the first message was encrypted.
 - `redact_message` names in `original_remains` the message that still stands when only a correction that does not count was deleted.
 - A message written before its room was encrypted shows the text of a later correction in every tool that reads messages. It showed the old text. `edit_unreadable` also says when that could not be checked.
