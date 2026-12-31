@@ -46,7 +46,7 @@ async function loadPolls() {
 }
 /** Turns raw events into messages: edits replace the text, reactions are counted. */
 function messages(events) {
-  const list = [], by = new Map(), edits = [], reactions = [];
+  const list = [], by = new Map(), lost = [], edits = [], reactions = [];
   for (const e of events) {
     const raw = e.event || {}, content = raw.content || {}, rel = content["m.relates_to"] || {};
     if (e.status === "unable_to_decrypt") { list.push({ e, off: "This message could not be decrypted." }); continue; }
@@ -63,9 +63,12 @@ function messages(events) {
   const time = (e) => e.origin_server_ts || 0;
   for (const [id, e, text] of edits.sort((a, b) => time(a[1]) - time(b[1]))) {
     if (typeof text !== "string") continue;
-    let m = by.get(id);
-    if (!m) { list.push(m = { e }); by.set(id, m); }
+    // Of a message that is not here: one entry for each sender, as only one of them wrote it.
+    let m = by.get(id) || lost.find((m) => m.id === id && m.e.sender === e.sender);
+    if (!m) { list.push(m = { e, id }); lost.push(m); }
     if (m.e.sender !== e.sender || m.off) continue;
+    // Nobody but its sender can write in an encrypted message.
+    if (m.e.status === "decrypted" && e.status === "plaintext") continue;
     if (typeof e.event.content["m.new_content"].body !== "string") {
       m.kind = "Poll";
       // The votes came with an older question.
@@ -74,7 +77,7 @@ function messages(events) {
     m.text = text; m.edited = true; m.suspicious ||= e.suspicious;
   }
   for (const [{ event_id, key }, sender] of reactions) {
-    const all = by.get(event_id) && (by.get(event_id).reactions ||= new Map());
+    const m = by.get(event_id) || lost.find((m) => m.id === event_id), all = m && (m.reactions ||= new Map());
     all?.set(String(key), (all.get(String(key)) || new Set()).add(sender));
   }
   return list.sort((a, b) => time(a.e) - time(b.e));

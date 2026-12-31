@@ -1470,7 +1470,8 @@ pub struct ReadPollResult {
     pub people: Option<usize>,
     pub ended: bool,
     /// `true` if the sender corrected the poll and this device cannot read the
-    /// correction: question and answers are outdated, and votes can be missing.
+    /// correction, or if that could not be checked: question and answers can be
+    /// outdated, and votes can be missing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub edit_unreadable: bool,
     /// `true` if the sender wants the votes hidden until the poll ends.
@@ -1556,10 +1557,7 @@ async fn poll_of(
     event_id: OwnedEventId,
 ) -> Result<(OwnedEventId, polls::Poll, ReadPollResult), ErrorData> {
     let (event_id, event) = corrected_message(room, event_id).await?;
-    let event = event
-        .raw()
-        .deserialize_as::<serde_json::Value>()
-        .unwrap_or_default();
+    let (event, edit_unreadable) = current_json(room, &event).await;
     let kind = event.get("type").and_then(|kind| kind.as_str());
     let content = latest_edit(&event).unwrap_or_else(|| &event["content"]);
     let poll = polls::is_start(kind)
@@ -1622,7 +1620,7 @@ async fn poll_of(
         suspicious: content_is_suspicious(content).then_some(true),
         question: content_sandbox::escape_injection_markers(&poll.question),
         answers,
-        edit_unreadable: edit_is_unreadable(&event),
+        edit_unreadable,
         max_selections: poll.max_selections,
         people: (!hidden).then_some(people),
         ended: end.is_some(),
@@ -2514,6 +2512,9 @@ pub struct SearchHit {
     /// The homeserver cannot have counted it.
     #[serde(skip)]
     decrypted: bool,
+    /// Its text has the words as they were searched.
+    #[serde(skip)]
+    literal: bool,
     #[serde(skip)]
     written: Written,
 }
@@ -2727,6 +2728,8 @@ struct Corrections {
     readable: HashMap<(String, String), Written>,
     /// ... and the latest that this device has no key for.
     unreadable: HashMap<(String, String), Written>,
+    /// Messages that were encrypted.
+    encrypted: HashSet<String>,
 }
 
 impl Corrections {
@@ -2734,6 +2737,9 @@ impl Corrections {
         let mut found = Self::default();
         for event in read {
             let Some(id) = &event.event_id else { continue };
+            if !was_open(event) {
+                found.encrypted.insert(id.clone());
+            }
             let unsigned = event.event.as_ref().map(|raw| &raw["unsigned"]);
             if unsigned.is_some_and(|unsigned| unsigned.get("redacted_because").is_some()) {
                 found.deleted.insert(id.clone());
@@ -2772,6 +2778,7 @@ impl Corrections {
 
     fn extend(&mut self, other: Self) {
         self.deleted.extend(other.deleted);
+        self.encrypted.extend(other.encrypted);
         for (of, written) in other.readable {
             Self::keep_later(&mut self.readable, of, written);
         }
@@ -2794,6 +2801,12 @@ impl Corrections {
     fn is_outdated(&self, text: &Shown<'_>, written: &Written) -> bool {
         text.replaces.is_some_and(|id| self.deleted.contains(id))
             || Self::has_later(&self.readable, text, written)
+    }
+
+    /// Whether `hit` has in clear what its message or the corrected one had encrypted:
+    /// anybody on the way can have written that.
+    fn is_forged(&self, hit: &SearchHit) -> bool {
+        !hit.decrypted && message_of(hit).is_some_and(|id| self.encrypted.contains(id))
     }
 
     /// Whether there is a later correction that this device has no key for.
@@ -2898,20 +2911,29 @@ fn current_hit(
     words: &[String],
 ) -> Option<SearchHit> {
     let of = message_of(&hit);
+    let its = |room: &Room, message: &ReadEvent| {
+        room.room_id().as_str() == hit.room_id && message.event_id.as_ref() == of
+    };
+    if corrections.is_forged(&hit) {
+        return None;
+    }
     if !corrections.is_outdated(&shown_hit(&hit), &hit.written) {
         if of.is_some_and(|id| found.unsure.contains(id)) {
             hit.edit_unreadable = Some(true);
         }
         return Some(hit);
     }
-    let (room, message) = found.messages.iter().find(|(room, message)| {
-        room.room_id().as_str() == hit.room_id
-            && message.event_id.as_ref() == of
-            && message.sender == hit.sender
-    })?;
-    let has_them = has_words(message.event.as_ref()?, words);
+    let (room, message) = found
+        .messages
+        .iter()
+        .find(|(room, message)| its(room, message) && message.sender == hit.sender)?;
+    // The homeserver also finds other forms of a word.
+    let has_them = !hit.literal || has_words(message.event.as_ref()?, words);
     let mut now = has_them.then(|| encrypted_hit(message.clone(), room))?;
     now.rank = hit.rank;
+    if of.is_some_and(|id| found.unsure.contains(id)) {
+        now.edit_unreadable = Some(true);
+    }
     (!corrections.is_outdated(&shown_hit(&now), &now.written)).then_some(now)
 }
 
@@ -2958,6 +2980,7 @@ async fn search_one_encrypted(
     }
     let unreadable = read.iter().filter(|event| !shown_event(event).readable);
     let unreadable = unreadable.count();
+    let mut read = without_forged(read);
     // Before the comparison: an outdated text alone looks like the current one.
     let corrections = Corrections::of(&read);
     read.retain(|event| {
@@ -2999,6 +3022,7 @@ fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
         suspicious: event.suspicious || any_suspicious([room_name.as_deref()]).is_some(),
         room_name,
         decrypted: event.status == "decrypted",
+        literal: true,
     }
 }
 
@@ -3130,10 +3154,18 @@ impl Newest {
 /// the correction that came before it in that order.
 fn newest_finder()
 -> impl FnMut(&matrix_sdk::deserialized_responses::TimelineEvent) -> Option<Newest> {
-    let mut corrections: HashMap<(String, String), serde_json::Value> = HashMap::new();
+    // The newest of all, and the newest encrypted one: an encrypted message is not
+    // corrected in clear.
+    let mut all: HashMap<(String, String), serde_json::Value> = HashMap::new();
+    let mut encrypted = all.clone();
     move |event| {
         if let Some(mut newest) = as_newest(event) {
             let key = newest.event_id.clone().zip(newest.sender.clone());
+            let corrections = if is_encrypted(event) {
+                &mut encrypted
+            } else {
+                &mut all
+            };
             if let Some(correction) = key.and_then(|key| corrections.remove(&key))
                 && let Some(raw) = &mut newest.raw
             {
@@ -3144,7 +3176,11 @@ fn newest_finder()
         let raw = event.raw().deserialize_as::<serde_json::Value>().ok()?;
         let target = raw.get("content").and_then(replaced_event)?.to_string();
         let sender = raw.get("sender")?.as_str()?.to_owned();
-        corrections.entry((target, sender)).or_insert(raw);
+        if is_encrypted(event) {
+            let of = (target.clone(), sender.clone());
+            encrypted.entry(of).or_insert_with(|| raw.clone());
+        }
+        all.entry((target, sender)).or_insert(raw);
         None
     }
 }
@@ -3152,7 +3188,7 @@ fn newest_finder()
 /// `event` as the newest message of its room, or `None` if it is something
 /// else: a member event, a reaction, a correction, a deleted message.
 fn as_newest(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> Option<Newest> {
-    let raw = event.raw().deserialize_as::<serde_json::Value>().ok()?;
+    let raw = trusted_json(event);
     let text = |key: &str| raw.get(key).and_then(|v| v.as_str()).map(str::to_owned);
     let event_type = text("type")?;
     let content = raw.get("content")?.as_object()?;
@@ -3199,8 +3235,14 @@ fn previewed(room: &matrix_sdk::Room) -> Newest {
     let latest = room.latest_event();
     let at = latest.timestamp().map(|ts| ts.get().into());
     if let matrix_sdk::latest_events::LatestEventValue::Remote(ref event) = latest {
+        // In clear, although the message may be encrypted: then its text is not known.
+        let is_sure = is_encrypted(event) || !room.encryption_state().is_encrypted();
         return as_newest(event)
-            .or_else(|| corrected(event))
+            .or_else(|| {
+                let mut newest = corrected(event)?;
+                newest.raw.take_if(|_| !is_sure);
+                Some(newest)
+            })
             // Only the time of something that is no message, to sort by.
             .unwrap_or_else(|| Newest {
                 at,
@@ -4107,11 +4149,13 @@ fn outside_html(text: &str) -> String {
 }
 
 /// Whom a message mentions as it stands now, `latest` being its last edit. An
-/// edit notifies only those who are not among them.
+/// edit notifies only those who are not among them. Of an `encrypted` message only an
+/// encrypted edit counts.
 async fn already_mentioned(
     room: &Room,
     original: &OriginalRoomMessageEvent,
     latest: Option<OwnedEventId>,
+    encrypted: bool,
 ) -> Option<Mentions> {
     let mentions = |content: &serde_json::Value| {
         let stored = content.get("m.mentions").cloned();
@@ -4121,6 +4165,8 @@ async fn already_mentioned(
     };
     if let Some(id) = latest
         && let Ok(edit) = room.event(&id, None).await
+        && (!encrypted || edit.encryption_info().is_some())
+        && edit.sender().is_some_and(|by| by == original.sender)
         && let Ok(Some(content)) = edit.raw().get_field::<serde_json::Value>("content")
         && let Some(new) = content.get("m.new_content")
     {
@@ -5176,7 +5222,7 @@ impl MatrixMcpService {
             let caller_user_id = client
                 .user_id()
                 .ok_or_else(|| ErrorData::internal_error("matrix client has no user_id", None))?;
-            let (original, latest) = loop {
+            let (original, latest, encrypted) = loop {
                 let target_tle = room
                     .event(&event_id, None)
                     .await
@@ -5215,10 +5261,10 @@ impl MatrixMcpService {
                     let id = unsigned.pointer("/m.relations/m.replace/event_id")?;
                     id.as_str()?.parse().ok()
                 });
-                break (original, latest);
+                break (original, latest, is_encrypted(&target_tle));
             };
             // Always with a list, or `@room` would count anew with each edit.
-            let known = already_mentioned(&room, &original, latest).await;
+            let known = already_mentioned(&room, &original, latest, encrypted).await;
             let new_content = markdown_message(&params.new_body)
                 .add_mentions(Mentions::new())
                 .make_replacement(ReplacementMetadata::new(original.event_id, known));
@@ -5289,10 +5335,7 @@ impl MatrixMcpService {
                 )
             })?;
             let (event_id, source_tle) = corrected_message(&source_room, event_id).await?;
-            let source = source_tle
-                .raw()
-                .deserialize_as::<serde_json::Value>()
-                .unwrap_or_default();
+            let (source, edit_unreadable) = current_json(&source_room, &source_tle).await;
             let source_content: RoomMessageEventContent = source
                 .get("content")
                 .and_then(|c| serde_json::from_value(c.clone()).ok())
@@ -5301,11 +5344,11 @@ impl MatrixMcpService {
             // require download + re-upload (and a fresh megolm session
             // for the target room), which is more product surface than
             // this tool is meant to take on.
-            if edit_is_unreadable(&source) {
+            if edit_unreadable {
                 return Err(ErrorData::invalid_params(
                     format!(
-                        "{event_id} was corrected, but the corrected text could not be \
-                         read, so nothing was forwarded"
+                        "{event_id} was or may have been corrected, but the corrected text \
+                         could not be read, so nothing was forwarded"
                     ),
                     None,
                 ));
@@ -7298,8 +7341,8 @@ impl MatrixMcpService {
             ensure_open(&state)?;
             if state.edit_unreadable {
                 return Err(ErrorData::invalid_params(
-                    "nothing was sent: the sender corrected this poll and this device cannot \
-                     read the correction, so the answers are not known",
+                    "nothing was sent: the sender corrected this poll, or may have, and the \
+                     correction could not be read, so the answers are not known",
                     None,
                 ));
             }
@@ -8779,6 +8822,7 @@ impl MatrixMcpService {
             // Then the count is only of what is left out below, such as deleted messages.
             let are_all = room_events.results.len() < limit && room_events.next_batch.is_none();
 
+            let words = query_words(&params.query);
             // Map each SearchResult to a SearchHit. Audit envelope only —
             // query terms and hit bodies are never written to the audit log.
             let hits: Vec<SearchHit> = room_events
@@ -8839,6 +8883,7 @@ impl MatrixMcpService {
                         suspicious: suspicious || any_suspicious([room_name.as_deref()]).is_some(),
                         room_name,
                         decrypted: false,
+                        literal: has_words(&raw_val, &words),
                         written: Written::default(),
                     };
                     hit.written = written(Some(&raw_val), &shown_hit(&hit));
@@ -8870,7 +8915,6 @@ impl MatrixMcpService {
             let corrected: HashSet<_> =
                 hits.iter().filter_map(|hit| hit.replaces.clone()).collect();
             let corrections = &encrypted.corrections;
-            let words = query_words(&params.query);
             let mut shown_ids = HashSet::new();
             let mut hits: Vec<_> = hits
                 .into_iter()
@@ -8885,7 +8929,9 @@ impl MatrixMcpService {
             let known: HashSet<_> = hits.iter().filter_map(|hit| hit.event_id.clone()).collect();
             let is_known =
                 |hit: &SearchHit| hit.event_id.as_ref().is_some_and(|id| known.contains(id));
-            encrypted.hits.retain(|hit| !is_known(hit));
+            encrypted
+                .hits
+                .retain(|hit| !is_known(hit) && !corrections.is_forged(hit));
             let all = hits.into_iter().chain(encrypted.hits).collect();
             let (hits, others): (Vec<_>, Vec<_>) = without_corrections(all, shown_hit)
                 .into_iter()
@@ -11617,6 +11663,7 @@ fn listed(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
             _ => {}
         }
     }
+    events = without_forged(events);
     // The homeserver keeps the corrections of a deleted message.
     let deleted = Corrections::of(&events).deleted;
     events.retain(|event| {
@@ -11638,20 +11685,90 @@ fn listed(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
     })
 }
 
-/// The JSON of `event`, without a correction that the homeserver sends along in clear
-/// with an encrypted message: anybody on the way can have written that.
+/// Leaves out the corrections in clear of an encrypted message: anybody on the way can
+/// have written them. The same when the message is not in `events` but has an encrypted
+/// correction there. For every list of events that is compared or shown.
+pub fn without_forged(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
+    let (open, closed): (Vec<_>, Vec<_>) = events.iter().partition(|event| was_open(event));
+    let ids = |of: Vec<&ReadEvent>| -> HashSet<String> {
+        of.into_iter()
+            .filter_map(|event| event.event_id.clone())
+            .collect()
+    };
+    let (open, closed) = (ids(open), ids(closed));
+    let encrypted: HashSet<(String, Option<String>)> = events
+        .iter()
+        .filter(|event| event.status == "decrypted")
+        .filter_map(|event| Some((event.replaces.clone()?, event.sender.clone())))
+        .collect();
+    events.retain(|event| {
+        // The same event a second time, in clear.
+        if was_open(event)
+            && event
+                .event_id
+                .as_ref()
+                .is_some_and(|id| closed.contains(id))
+        {
+            return false;
+        }
+        let of = event.replaces.as_ref();
+        let Some(of) = of.filter(|_| event.status == "plaintext") else {
+            return true;
+        };
+        !closed.contains(of)
+            && (open.contains(of) || !encrypted.contains(&(of.clone(), event.sender.clone())))
+    });
+    events
+}
+
+/// Whether `event` was sent in clear. A deleted one that was encrypted has only its
+/// type to say so.
+fn was_open(event: &ReadEvent) -> bool {
+    let raw = event.event.as_ref();
+    event.status == "plaintext" && raw.is_none_or(|raw| raw["type"] != "m.room.encrypted")
+}
+
+/// Whether `event` was encrypted, also if it was deleted since.
+pub fn was_encrypted(event: &TimelineEvent) -> bool {
+    let kind = event.raw().get_field::<String>("type");
+    is_encrypted(event) || kind.is_ok_and(|kind| kind.as_deref() == Some("m.room.encrypted"))
+}
+
+const fn is_encrypted(event: &TimelineEvent) -> bool {
+    use matrix_sdk::deserialized_responses::TimelineEventKind::PlainText;
+    !matches!(event.kind, PlainText { .. })
+}
+
+/// What an encrypted event says in clear.
+const OUTSIDE: [&str; 6] = [
+    "algorithm",
+    "ciphertext",
+    "device_id",
+    "m.relates_to",
+    "sender_key",
+    "session_id",
+];
+
+/// The JSON of `event`, without what the homeserver sends along in clear with an
+/// encrypted message, such as a correction: anybody on the way can have written that.
 fn trusted_json(event: &TimelineEvent) -> serde_json::Value {
     use matrix_sdk::deserialized_responses::{
         TimelineEventKind, UnsignedDecryptionResult, UnsignedEventLocation,
     };
     let mut value: serde_json::Value = event.raw().deserialize_as().unwrap_or_default();
-    let TimelineEventKind::Decrypted(decrypted) = &event.kind else {
-        return value;
+    let edit = match &event.kind {
+        TimelineEventKind::PlainText { .. } => return value,
+        TimelineEventKind::UnableToDecrypt { .. } => None,
+        TimelineEventKind::Decrypted(decrypted) => decrypted
+            .unsigned_encryption_info
+            .as_ref()
+            .and_then(|info| info.get(&UnsignedEventLocation::RelationsReplace)),
     };
-    let edit = decrypted
-        .unsigned_encryption_info
-        .as_ref()
-        .and_then(|info| info.get(&UnsignedEventLocation::RelationsReplace));
+    if matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. })
+        && let Some(content) = value["content"].as_object_mut()
+    {
+        content.retain(|name, _| OUTSIDE.contains(&name.as_str()));
+    }
     let was_encrypted = matches!(edit, Some(UnsignedDecryptionResult::Decrypted(_)));
     if !was_encrypted
         && let Some(relations) = value.pointer_mut("/unsigned/m.relations")
@@ -11670,8 +11787,10 @@ fn trusted_json(event: &TimelineEvent) -> serde_json::Value {
 /// Says for each value whether there is a later correction that cannot be read.
 fn take_over_edits(values: &mut [serde_json::Value], encrypted: &[bool]) -> Vec<bool> {
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-    // By message and sender: what can be read, and what cannot.
+    // By message and sender: what can be read, what of it was encrypted, and what
+    // cannot be read.
     let mut readable: HashMap<(String, String), (Written, usize)> = HashMap::new();
+    let mut closed = readable.clone();
     let mut dark: HashMap<(String, String), Written> = HashMap::new();
     for (at, value) in values.iter().enumerate() {
         let of = replaced_event(&value["content"]);
@@ -11686,6 +11805,12 @@ fn take_over_edits(values: &mut [serde_json::Value], encrypted: &[bool]) -> Vec<
             let kept = dark.entry(of).or_default();
             *kept = std::mem::take(kept).max(written);
         } else if value["content"]["m.new_content"].is_object() {
+            if encrypted[at] {
+                let kept = closed.entry(of.clone()).or_default();
+                if written > kept.0 {
+                    *kept = (written.clone(), at);
+                }
+            }
             let kept = readable.entry(of).or_default();
             if written > kept.0 {
                 *kept = (written, at);
@@ -11704,10 +11829,10 @@ fn take_over_edits(values: &mut [serde_json::Value], encrypted: &[bool]) -> Vec<
             let sent = sent_edit(value);
             let has_text = latest_edit(value).is_some();
             let mut current = sent.clone().filter(|_| has_text).unwrap_or_default();
-            if let Some((written, from)) = readable.get(&of)
+            // Nobody but its sender can write in an encrypted message.
+            let edits = if encrypted[at] { &closed } else { &readable };
+            if let Some((written, from)) = edits.get(&of)
                 && *written > current
-                // Nobody but its sender can write in an encrypted message.
-                && (encrypted[*from] || !encrypted[at])
             {
                 current = written.clone();
                 let edit = values[*from].clone();
@@ -11739,13 +11864,7 @@ pub fn read_events_from_chunk(
     // First pass: deserialise every event and collect the set of event ids
     // that are the root of at least one m.thread relation in this batch.
     let mut values: Vec<serde_json::Value> = chunk.iter().map(trusted_json).collect();
-    let encrypted: Vec<bool> = chunk
-        .iter()
-        .map(|tle| {
-            use matrix_sdk::deserialized_responses::TimelineEventKind::PlainText;
-            !matches!(tle.kind, PlainText { .. })
-        })
-        .collect();
+    let encrypted: Vec<bool> = chunk.iter().map(is_encrypted).collect();
     let unreadable = take_over_edits(&mut values, &encrypted);
 
     // Build the set of thread-root ids referenced in this batch.
@@ -11860,8 +11979,7 @@ pub fn read_events_from_chunk(
 /// Whether `event` may have a correction that the homeserver does not send along: one
 /// that is encrypted, of a message that is not.
 fn may_hide_an_edit(event: &TimelineEvent) -> bool {
-    use matrix_sdk::deserialized_responses::TimelineEventKind::PlainText;
-    matches!(event.kind, PlainText { .. })
+    !is_encrypted(event)
         && event
             .raw()
             .deserialize_as::<serde_json::Value>()
@@ -11954,6 +12072,17 @@ async fn read_current(room: &Room, chunk: Vec<TimelineEvent>) -> Vec<ReadEvent> 
         }
     }
     events
+}
+
+/// The JSON of one message with its current text, and whether it has or may have a later
+/// one that cannot be read. `Null` without the key.
+async fn current_json(room: &Room, event: &TimelineEvent) -> (serde_json::Value, bool) {
+    let read = read_current(room, vec![event.clone()]).await;
+    let read = read.into_iter().next();
+    let unsure = read
+        .as_ref()
+        .is_some_and(|read| read.edit_unreadable == Some(true));
+    (read.and_then(|read| read.event).unwrap_or_default(), unsure)
 }
 
 /// Turn a `/relations` chunk into the reactions it carries.
@@ -13973,6 +14102,163 @@ mod tests {
         }
     }
 
+    /// `event` as this device has it: in clear, or decrypted.
+    fn received(event: &serde_json::Value, encrypted: bool) -> TimelineEvent {
+        let raw = matrix_sdk::ruma::serde::Raw::new(event).unwrap();
+        if !encrypted {
+            return TimelineEvent::from_plaintext(raw.cast_unchecked());
+        }
+        let decrypted = serde_json::json!({"event": raw, "encryption_info": {
+            "sender": event["sender"], "sender_device": null, "verification_state": "Verified",
+            "algorithm_info": {"MegolmV1AesSha2": {
+                "curve25519_key": "k", "sender_claimed_keys": {}, "session_id": "s",
+            }},
+        }});
+        TimelineEvent::from_decrypted(serde_json::from_value(decrypted).unwrap(), None)
+    }
+
+    fn message_at(id: &str, at: u32, body: &str, of: Option<&str>) -> serde_json::Value {
+        let mut event = serde_json::json!({
+            "type": "m.room.message", "event_id": id, "sender": "@a:example.org",
+            "origin_server_ts": at, "content": {"msgtype": "m.text", "body": body},
+        });
+        if let Some(of) = of {
+            event["content"]["m.new_content"] = serde_json::json!({"body": body});
+            event["content"]["m.relates_to"] =
+                serde_json::json!({"rel_type": "m.replace", "event_id": of});
+        }
+        event
+    }
+
+    #[test]
+    fn a_correction_in_clear_of_an_encrypted_message_counts_nowhere() {
+        let original = message_at("$a", 1, "at five", None);
+        let genuine = received(&message_at("$c", 2, "at six", Some("$a")), true);
+        let forged = message_at("$f", 3, "at nine", Some("$a"));
+        let sent = |encrypted: bool| received(&original, encrypted);
+        let forged_one = || received(&forged, false);
+        let list = |chunk: Vec<TimelineEvent>| {
+            let events: Vec<_> = super::listed(read_events_from_chunk(chunk))
+                .into_iter()
+                .map(|event| (event.event_id.unwrap(), event.untrusted_body.unwrap()))
+                .collect();
+            serde_json::to_string(&events).unwrap()
+        };
+        for (chunk, id, text) in [
+            (vec![forged_one(), sent(true)], "$a", "at five"),
+            (
+                vec![forged_one(), genuine.clone(), sent(true)],
+                "$a",
+                "at six",
+            ),
+            // The message is on another page.
+            (vec![forged_one(), genuine.clone()], "$c", "at six"),
+            (vec![forged_one(), sent(false)], "$a", "at nine"),
+        ] {
+            let shown = list(chunk);
+            assert!(shown.contains(id) && shown.contains(text), "{shown}");
+            assert_eq!(shown.matches("trust=").count(), 1, "{shown}");
+        }
+
+        // The message was deleted, or comes a second time in clear.
+        let mut gone = original.clone();
+        gone["type"] = "m.room.encrypted".into();
+        gone["content"] = serde_json::json!({});
+        let of = |chunk| {
+            super::without_forged(read_events_from_chunk(chunk))
+                .into_iter()
+                .map(|event| event.event_id.unwrap() + event.status)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(vec![forged_one(), received(&gone, false)]),
+            ["$aplaintext"]
+        );
+        assert_eq!(
+            of(vec![forged_one(), sent(true), sent(false)]),
+            ["$adecrypted"]
+        );
+        // Text in clear beside what cannot be decrypted.
+        let mut dark = forged.clone();
+        dark["type"] = "m.room.encrypted".into();
+        dark["content"]["algorithm"] = "m.megolm.v1.aes-sha2".into();
+        let info = serde_json::json!({"session_id": "s", "reason": "MalformedEncryptedEvent"});
+        let dark = TimelineEvent::from_utd(
+            matrix_sdk::ruma::serde::Raw::new(&dark)
+                .unwrap()
+                .cast_unchecked(),
+            serde_json::from_value(info).unwrap(),
+        );
+        let dark = read_events_from_chunk(vec![dark]).remove(0);
+        assert_eq!(dark.status, "unable_to_decrypt");
+        assert_eq!(
+            (dark.replaces.as_deref(), dark.untrusted_body),
+            (Some("$a"), None)
+        );
+
+        // The newest text of a room, from events that come newest first.
+        let newest = |events: Vec<TimelineEvent>| {
+            let mut find = super::newest_finder();
+            events.iter().find_map(&mut find).unwrap().text().0.unwrap()
+        };
+        assert_eq!(newest(vec![forged_one(), sent(true)]), "at five");
+        assert_eq!(newest(vec![forged_one(), genuine, sent(true)]), "at six");
+        assert_eq!(newest(vec![forged_one(), sent(false)]), "at nine");
+        let mut with_edit = original.clone();
+        with_edit["unsigned"]["m.relations"]["m.replace"] = forged.clone();
+        assert_eq!(newest(vec![received(&with_edit, true)]), "at five");
+        assert_eq!(newest(vec![received(&with_edit, false)]), "at nine");
+    }
+
+    #[tokio::test]
+    async fn a_hit_of_the_search_is_compared_with_its_message() {
+        let hs = homeserver().await;
+        let folder = tempfile::tempdir().unwrap();
+        let (_clients, service) = service_on(&hs, &folder, None);
+        let context = contexts(&service);
+        let identity = identity_on("DEVICE");
+        service
+            .list_joined_rooms(context(&identity, "t"))
+            .await
+            .unwrap();
+        wait_for(&hs, "since=s1", 1).await;
+        let client = service.client_for(&context(&identity, "t")).await.unwrap();
+        let room = client
+            .get_room("!secret:example.org".try_into().unwrap())
+            .unwrap();
+        let read = |event: &serde_json::Value, encrypted: bool| {
+            read_events_from_chunk(vec![received(event, encrypted)]).remove(0)
+        };
+        let words = ["meetings".to_owned()];
+        let original = message_at("$a", 1, "meeting at five", None);
+        let forged = message_at("$f", 3, "meetings at nine", Some("$a"));
+        let search = |hit: &serde_json::Value, message: ReadEvent, literal: bool, unsure: bool| {
+            let found = super::Found {
+                corrections: super::Corrections::of(std::slice::from_ref(&message)),
+                messages: vec![(room.clone(), message)],
+                unsure: unsure.then(|| "$a".to_owned()).into_iter().collect(),
+            };
+            let mut hit = super::encrypted_hit(read(hit, false), &room);
+            hit.literal = literal;
+            super::current_hit(hit, &found, &found.corrections, &words)
+        };
+        assert!(search(&forged, read(&original, true), true, false).is_none());
+        assert!(search(&forged, read(&original, false), true, false).is_some());
+        // The homeserver gives its text as that of the message itself.
+        assert!(search(&original, read(&original, true), true, false).is_none());
+        assert!(search(&original, read(&original, false), true, false).is_some());
+        // Found by another form of the word, and corrected since.
+        let mut corrected = original.clone();
+        corrected["unsigned"]["m.relations"]["m.replace"] =
+            message_at("$c", 9, "meeting at six", Some("$a"));
+        assert!(search(&original, read(&corrected, false), true, false).is_none());
+        for unsure in [false, true] {
+            let hit = search(&original, read(&corrected, false), false, unsure).unwrap();
+            assert!(hit.untrusted_body.unwrap().contains("at six"));
+            assert_eq!(hit.edit_unreadable, unsure.then_some(true));
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn every_tool_finds_a_correction_that_the_homeserver_does_not_send_along() {
@@ -14088,6 +14374,23 @@ mod tests {
         let params = serde_json::json!({"room_id": SECRET, "from": "older"});
         let page = call!(service.read_recent_messages, ctx(), params).unwrap();
         check(&page["events"], "");
+
+        wiremock::Mock::given(wiremock::matchers::path_regex("/send/m.room.message/"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"event_id": "$sent"})),
+            )
+            .mount(&hs)
+            .await;
+        for (id, text) in [("$new", Some("key two")), ("$fails", None)] {
+            let params = serde_json::json!({"source_room_id": SECRET, "event_id": id,
+                "target_room_id": "!plain:example.org", "prefix": ""});
+            let forwarded = call!(service.message_forward, ctx(), params);
+            assert_eq!(forwarded.is_ok(), text.is_some(), "{forwarded:?}");
+            let sent = requests(&hs, "/send/m.room.message/").await;
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].2["body"], "key two");
+        }
 
         let found = call!(service.search_messages, ctx(), {"query": "key"}).unwrap();
         let hits = found["results"].as_array().unwrap();

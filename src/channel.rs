@@ -58,6 +58,7 @@ use std::time::{Duration, Instant};
 
 // Two distinct `ReceiptType`s: the API one is what you send, the events one
 // is what you read back out of the store.
+use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::events::macros::EventContent;
 use matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent;
@@ -979,6 +980,16 @@ pub async fn replay_missed(client: Client, mxid: String, route: String, registry
     }
 }
 
+/// The events of `read`, newest first, that are newer than the `watermark`, and
+/// whether there can be more of them than are replayed.
+fn unseen_ids(read: &[crate::mcp::ReadEvent], watermark: Option<&str>) -> (HashSet<String>, bool) {
+    let ids: Vec<&String> = read.iter().filter_map(|e| e.event_id.as_ref()).collect();
+    let seen_at = ids.iter().position(|id| Some(id.as_str()) == watermark);
+    let new = &ids[..seen_at.unwrap_or(ids.len())];
+    let truncated = seen_at.is_none() && new.len() > REPLAY_MAX;
+    (new.iter().map(|id| (*id).clone()).collect(), truncated)
+}
+
 async fn replay_room(
     room: &Room,
     mxid: &str,
@@ -1005,7 +1016,12 @@ async fn replay_room(
         return 0;
     };
 
-    let decoded = crate::mcp::read_events_from_chunk(messages.chunk);
+    let read = crate::mcp::read_events_from_chunk(messages.chunk);
+    // Before any is left out: the receipt can be on one of those.
+    let (new_ids, truncated) = unseen_ids(&read, watermark.as_ref().map(|id| id.as_str()));
+    // Before the watermark cut: a message the session has seen says as well whether
+    // its correction had to be encrypted.
+    let decoded = crate::mcp::without_forged(read);
 
     // Everything this walk already fetched, so a reply to a message inside the
     // same window is quoted without a second round trip. Built before the
@@ -1014,25 +1030,21 @@ async fn replay_room(
     // half the cut removes.
     let quotable = quotable_from(&decoded, room.room_id().as_str());
 
-    let mut unseen = Vec::new();
-    let mut reached_watermark = false;
-    for event in decoded {
-        let Some(id) = event.event_id.clone() else {
-            continue;
-        };
-        if watermark.as_ref().is_some_and(|w| w.as_str() == id) {
-            reached_watermark = true;
-            break;
-        }
-        unseen.push(event);
-    }
+    let mut unseen: Vec<_> = decoded
+        .into_iter()
+        .filter(|event| {
+            event
+                .event_id
+                .as_ref()
+                .is_some_and(|id| new_ids.contains(id))
+        })
+        .collect();
 
     // No watermark means nothing has ever been acknowledged in this room. The
     // capped window is replayed rather than skipped, because the alternative
     // loses every message sent before an agent first attached — which is the
     // exact failure this function exists to prevent. It stops repeating as
     // soon as the agent acknowledges one.
-    let truncated = !reached_watermark && unseen.len() > REPLAY_MAX;
     unseen.truncate(REPLAY_MAX);
     unseen.reverse(); // oldest first, so the session reads them in order
 
@@ -1308,11 +1320,13 @@ fn supersede_edits(
     candidates: Vec<(crate::mcp::ReadEvent, Carried)>,
     mxid: &str,
 ) -> Vec<(crate::mcp::ReadEvent, Carried)> {
-    let mut newest: HashMap<String, (u64, String)> = HashMap::new();
+    // By sender: only the writer of a message can correct it.
+    let mut newest: HashMap<(String, Option<String>), (u64, String)> = HashMap::new();
     for (e, _) in &candidates {
         let (Some(target), Some(id)) = (replaces_of(e), e.event_id.as_deref()) else {
             continue;
         };
+        let target = (target, e.sender.clone());
         let ts = e.origin_server_ts.unwrap_or(0);
         // `>=` rather than `>`: on a tie the later position wins, and this
         // walks the batch in timeline order.
@@ -1324,7 +1338,6 @@ fn supersede_edits(
         return candidates;
     }
     let winners: HashSet<&str> = newest.values().map(|(_, id)| id.as_str()).collect();
-    let superseded: HashSet<&str> = newest.keys().map(String::as_str).collect();
 
     candidates
         .into_iter()
@@ -1352,7 +1365,7 @@ fn supersede_edits(
                 );
                 return false;
             }
-            if superseded.contains(id) {
+            if newest.contains_key(&(id.to_owned(), e.sender.clone())) {
                 debug!(
                     mxid = %mxid, event = %id,
                     "channel: not replaying a message an edit in this batch supersedes"
@@ -1880,12 +1893,16 @@ pub fn install_event_handler(
     let message_route = route.clone();
     let message_registry = registry.clone();
     client.add_event_handler(
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, client: Client| {
+        move |ev: OriginalSyncRoomMessageEvent,
+              room: Room,
+              client: Client,
+              encryption: Option<EncryptionInfo>| {
             let registry = message_registry.clone();
             let mxid = message_mxid.clone();
             let route = message_route.clone();
             async move {
-                push_message(&registry, &client, &mxid, &route, &room, &ev).await;
+                let encrypted = encryption.is_some();
+                push_message(&registry, &client, &mxid, &route, &room, (&ev, encrypted)).await;
             }
         },
     );
@@ -2049,13 +2066,47 @@ async fn handled_as_verdict(
     true
 }
 
+/// How long a live correction waits for the message that it names.
+const TARGET_TIME: Duration = Duration::from_secs(5);
+
+/// What a correction in clear can be, by the message that it names.
+#[derive(Debug, PartialEq, Eq)]
+enum InClear {
+    /// That message was sent in clear as well.
+    Allowed,
+    /// It was encrypted, so anybody on the way can have written the correction.
+    Forged,
+    /// It could not be read. The text goes out as a message of its own: the homeserver
+    /// can add such a one anyway, and it withdraws nothing.
+    Unknown,
+}
+
+fn in_clear(target: Option<&matrix_sdk::deserialized_responses::TimelineEvent>) -> InClear {
+    match target {
+        None => InClear::Unknown,
+        Some(target) if crate::mcp::was_encrypted(target) => InClear::Forged,
+        Some(_) => InClear::Allowed,
+    }
+}
+
+async fn correction_in_clear(room: &Room, target: &str) -> InClear {
+    if !room.encryption_state().is_encrypted() {
+        return InClear::Allowed;
+    }
+    let Ok(id) = target.parse::<matrix_sdk::ruma::OwnedEventId>() else {
+        return InClear::Unknown;
+    };
+    let asked = tokio::time::timeout(TARGET_TIME, room.load_or_fetch_event(&id, None)).await;
+    in_clear(asked.ok().and_then(Result::ok).as_ref())
+}
+
 async fn push_message(
     registry: &ChannelRegistry,
     client: &Client,
     mxid: &str,
     route: &str,
     room: &Room,
-    ev: &OriginalSyncRoomMessageEvent,
+    (ev, encrypted): (&OriginalSyncRoomMessageEvent, bool),
 ) {
     // Cheapest checks first. Sync runs for every authenticated identity
     // whether or not an agent is attached, so the common case is no listener.
@@ -2125,7 +2176,20 @@ async fn push_message(
     // future prompt into a room he controls.
     registry.remember_room(route, room.room_id().as_str()).await;
 
-    let (msgtype, replaces) = live_delivery(&ev.content);
+    let (msgtype, mut replaces) = live_delivery(&ev.content);
+    if let Some(target) = replaces.take_if(|_| !encrypted) {
+        match correction_in_clear(room, &target).await {
+            InClear::Allowed => replaces = Some(target),
+            InClear::Unknown => {}
+            InClear::Forged => {
+                warn!(
+                    mxid = %mxid, room = %room.room_id(), event = %ev.event_id,
+                    "channel: skipped, a correction in clear of an encrypted message"
+                );
+                return;
+            }
+        }
+    }
 
     let Some(carried) = carried_of_live(msgtype) else {
         info!(
@@ -2247,6 +2311,61 @@ mod tests {
             ],
             "verdicts, strangers and self must all be dropped, and nothing else"
         );
+    }
+
+    #[test]
+    fn a_live_correction_in_clear_is_compared_with_its_message() {
+        use matrix_sdk::deserialized_responses::TimelineEvent;
+        let sent = |kind: &str| {
+            let event = serde_json::json!({
+                "type": kind, "event_id": "$m", "sender": "@a:example.com", "content": {},
+            });
+            let raw = matrix_sdk::ruma::serde::Raw::new(&event).unwrap();
+            TimelineEvent::from_plaintext(raw.cast_unchecked())
+        };
+        assert_eq!(in_clear(None), InClear::Unknown);
+        assert_eq!(in_clear(Some(&sent("m.room.message"))), InClear::Allowed);
+        // Deleted since, so there is nothing left to decrypt.
+        assert_eq!(in_clear(Some(&sent("m.room.encrypted"))), InClear::Forged);
+    }
+
+    #[test]
+    fn what_is_new_is_counted_before_forged_corrections_are_left_out() {
+        let read: Vec<_> = (0..=REPLAY_MAX)
+            .map(|at| crate::mcp::ReadEvent {
+                event_id: Some(format!("${at}")),
+                ..read_event(&serde_json::json!({}))
+            })
+            .collect();
+        let (new, truncated) = unseen_ids(&read, None);
+        assert_eq!((new.len(), truncated), (REPLAY_MAX + 1, true));
+        let (new, truncated) = unseen_ids(&read, Some("$2"));
+        assert!(new.len() == 2 && new.contains("$0") && new.contains("$1") && !truncated);
+        assert!(unseen_ids(&read, Some("$0")).0.is_empty());
+    }
+
+    #[test]
+    fn a_correction_by_somebody_else_replaces_nothing() {
+        let edit = |id: &str, sender: &str, at: u64| {
+            let content = serde_json::json!({
+                "msgtype": "m.text", "body": id, "m.new_content": {"msgtype": "m.text", "body": id},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$m"},
+            });
+            crate::mcp::ReadEvent {
+                event_id: Some(id.to_owned()),
+                origin_server_ts: Some(at),
+                ..read_event_from(sender, &content)
+            }
+        };
+        let (a, b) = ("@a:example.com", "@b:example.com");
+        let allowed = [a.to_owned(), b.to_owned()];
+        let unseen = vec![edit("$c1", a, 1), edit("$c2", a, 2), edit("$f", b, 3)];
+        let out = replay_deliverable(unseen, "@me:example.com", &allowed, 100);
+        let ids: Vec<_> = out
+            .iter()
+            .filter_map(|(e, _)| e.event_id.as_deref())
+            .collect();
+        assert_eq!(ids, ["$c2", "$f"]);
     }
 
     #[test]
