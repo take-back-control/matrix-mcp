@@ -2481,6 +2481,9 @@ pub struct SearchHit {
     /// The message or the name of its room looks like an attempt to give
     /// instructions.
     pub suspicious: bool,
+    /// The homeserver cannot have counted it.
+    #[serde(skip)]
+    decrypted: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2578,6 +2581,8 @@ const ENCRYPTED_ROOMS: usize = 50;
 const ENCRYPTED_AT_ONCE: usize = 8;
 /// ... and for this long.
 const ENCRYPTED_TIME: Duration = Duration::from_secs(8);
+/// What [`READ_TIME`] keeps for the answer.
+const ANSWER_TIME: Duration = Duration::from_secs(5);
 
 /// What a search found in the encrypted rooms, and what it left out.
 struct EncryptedSearch<T> {
@@ -2705,6 +2710,19 @@ async fn search_one_encrypted(
     }
     let is_dark = |event: &ReadEvent| event.status == "unable_to_decrypt";
     let unreadable = read.iter().filter(|event| is_dark(event)).count();
+    // Some apps delete a message without its corrections.
+    let deleted: HashSet<String> = read
+        .iter()
+        .filter(|event| {
+            let unsigned = event.event.as_ref().map(|raw| &raw["unsigned"]);
+            unsigned.is_some_and(|unsigned| unsigned.get("redacted_because").is_some())
+        })
+        .filter_map(|event| event.event_id.clone())
+        .collect();
+    read.retain(|event| {
+        let of = event.replaces.as_ref();
+        of.is_none_or(|replaces| !deleted.contains(replaces))
+    });
     // Before the comparison: an outdated correction alone looks like the current text.
     let hits = without_corrections(read, |event| Shown {
         id: event.event_id.as_deref(),
@@ -2744,14 +2762,17 @@ fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
         edited: event.edited,
         suspicious: event.suspicious || any_suspicious([room_name.as_deref()]).is_some(),
         room_name,
+        decrypted: event.status == "decrypted",
     }
 }
 
-/// Looks for the words of `query` in the newest messages of encrypted `rooms`.
+/// Looks for the words of `query` in the newest messages of encrypted `rooms`,
+/// until `latest` at most.
 async fn search_encrypted(
     mut rooms: Vec<Room>,
     query: &str,
     only_one: bool,
+    latest: tokio::time::Instant,
 ) -> EncryptedSearch<SearchHit> {
     use futures::StreamExt as _;
     let pages = if only_one {
@@ -2770,7 +2791,7 @@ async fn search_encrypted(
     rooms.sort_by_key(|room| std::cmp::Reverse(previewed(room).at));
     rooms.truncate(ENCRYPTED_ROOMS);
     let words: Arc<[String]> = query_words(query).into();
-    let until = tokio::time::Instant::now() + ENCRYPTED_TIME;
+    let until = latest.min(tokio::time::Instant::now() + ENCRYPTED_TIME);
     let mut asked = futures::stream::iter(rooms)
         .map(|room| search_one_encrypted(room, Arc::clone(&words), pages, until))
         .buffer_unordered(ENCRYPTED_AT_ONCE);
@@ -8512,26 +8533,36 @@ impl MatrixMcpService {
                         edited,
                         suspicious: suspicious || any_suspicious([room_name.as_deref()]).is_some(),
                         room_name,
+                        decrypted: false,
                     }
                 })
                 .collect();
 
-            let found = hits.len();
-            let hits = without_corrections(hits, shown_hit);
-            let count = hits.len();
-            let total = server_total.map_or(count as u64, |total| {
-                total.saturating_sub((found - count) as u64)
-            });
             let only = params.room_id.as_deref();
             let (rooms, unsure) = encrypted_rooms(&client, only).await;
-            let mut encrypted = search_encrypted(rooms, &params.query, only.is_some()).await;
-            // The homeserver finds what was written there without encryption.
-            let known: HashSet<_> = hits.iter().filter_map(|hit| hit.event_id.clone()).collect();
-            encrypted
-                .hits
-                .retain(|hit| hit.event_id.as_ref().is_none_or(|id| !known.contains(id)));
+            // What the homeserver found must not be lost to a slow room.
+            let latest = tokio::time::Instant::from_std(started) + READ_TIME - ANSWER_TIME;
+            let mut encrypted =
+                search_encrypted(rooms, &params.query, only.is_some(), latest).await;
             let notes: Vec<String> = encrypted.note().into_iter().chain(unsure).collect();
-            let total = total + encrypted.hits.len() as u64;
+            // The homeserver finds what was written there without encryption, and
+            // perhaps the correction of a message whose current text is here.
+            let found = hits.len();
+            let known: HashSet<_> = hits.iter().filter_map(|hit| hit.event_id.clone()).collect();
+            let is_known =
+                |hit: &SearchHit| hit.event_id.as_ref().is_some_and(|id| known.contains(id));
+            encrypted.hits.retain(|hit| !is_known(hit));
+            let all = hits.into_iter().chain(encrypted.hits).collect();
+            let (hits, others): (Vec<_>, Vec<_>) = without_corrections(all, shown_hit)
+                .into_iter()
+                .partition(is_known);
+            encrypted.hits = others;
+            let shown = (hits.len() + encrypted.hits.len()) as u64;
+            let total = server_total.map_or(shown, |total| {
+                let uncounted = encrypted.hits.iter().filter(|hit| hit.decrypted).count();
+                let total = total.saturating_sub((found - hits.len()) as u64);
+                (total + uncounted as u64).max(shown)
+            });
             let results = both(hits, encrypted.hits, limit);
             let count = results.len();
             let res = structured_result(&SearchMessagesResult {
@@ -12931,31 +12962,42 @@ mod tests {
             "type": "m.room.message", "event_id": "$open", "room_id": "!plain:example.org",
             "sender": "@a:example.org", "origin_server_ts": 1, "content": {"body": "the key"},
         });
-        answer(
-            &hs,
-            "POST",
-            "v3/search",
-            200,
-            serde_json::json!({"search_categories": {"room_events": {
-                "count": 1, "results": [{"rank": 1.0, "result": hit}],
-            }}}),
-        )
-        .await;
         let text = |id: &str, body: &str| {
             serde_json::json!({
                 "type": "m.room.message", "event_id": id, "room_id": "!secret:example.org",
                 "sender": "@a:example.org", "origin_server_ts": 2, "content": {"body": body},
             })
         };
-        let correction = |id: &str, at: u32, body: &str| {
+        let correction = |of: &str, id: &str, at: u32, body: &str| {
             serde_json::json!({
                 "type": "m.room.message", "event_id": id, "room_id": "!secret:example.org",
                 "sender": "@a:example.org", "origin_server_ts": at, "content": {
                     "body": format!("* {body}"), "m.new_content": {"body": body},
-                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$first:example.org"},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": of},
                 },
             })
         };
+        // The homeserver finds the correction, the server the corrected message.
+        let moved = correction("$stays:example.org", "$moved", 3, "the key");
+        let mut stays = text("$stays:example.org", "the lock");
+        stays["unsigned"]["m.relations"]["m.replace"] = moved.clone();
+        // Deleted without its correction.
+        let mut gone = text("$gone:example.org", "");
+        gone["content"] = serde_json::json!({});
+        gone["unsigned"]["redacted_because"] = serde_json::json!({"type": "m.room.redaction"});
+        let left = correction("$gone:example.org", "$left", 3, "the key is 1234");
+        answer(
+            &hs,
+            "POST",
+            "v3/search",
+            200,
+            serde_json::json!({"search_categories": {"room_events": {
+                "count": 2, "results": [
+                    {"rank": 1.0, "result": hit}, {"rank": 0.5, "result": moved},
+                ],
+            }}}),
+        )
+        .await;
         answer(
             &hs,
             "GET",
@@ -12966,7 +13008,9 @@ mod tests {
                 // Found by the homeserver already.
                 hit,
                 // Corrected twice: the first correction is outdated.
-                correction("$late", 5, "the lock"), correction("$early", 4, "a key"),
+                correction("$first:example.org", "$late", 5, "the lock"),
+                correction("$first:example.org", "$early", 4, "a key"),
+                stays, moved, gone, left,
                 {
                     "type": "m.room.encrypted", "event_id": "$dark",
                     "room_id": "!secret:example.org", "sender": "@a:example.org",
@@ -12992,8 +13036,8 @@ mod tests {
             .iter()
             .map(|hit| hit["event_id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["$open", "$hit"], "{found}");
-        assert_eq!(found["total"], 2);
+        assert_eq!(ids, ["$open", "$hit", "$stays:example.org"], "{found}");
+        assert_eq!(found["total"], 3);
         let note = found["note"].as_str().unwrap();
         assert!(
             note.starts_with("1 room is") && note.contains("1 message that"),
@@ -13002,7 +13046,7 @@ mod tests {
         // Both kinds of rooms get a place in a short answer.
         let short = call!(service.search_messages, ctx(), {"query": "key", "limit": 1}).unwrap();
         assert_eq!(short["results"][0]["event_id"], "$open");
-        assert_eq!(short["total"], 2);
+        assert_eq!(short["total"], 3);
     }
 
     #[tokio::test]
