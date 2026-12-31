@@ -2531,6 +2531,9 @@ pub struct SearchHit {
     /// The homeserver cannot have counted it.
     #[serde(skip)]
     decrypted: bool,
+    /// The message that it says it corrects, without effect.
+    #[serde(skip)]
+    claimed: Option<String>,
     /// Its text has the words as they were searched.
     #[serde(skip)]
     literal: bool,
@@ -2816,6 +2819,13 @@ impl Corrections {
             .is_some_and(|later| later > written)
     }
 
+    /// Whether `event` corrects a deleted message, or says so.
+    fn is_of_deleted(&self, event: &ReadEvent) -> bool {
+        let claimed = event.event.as_ref().and_then(claimed);
+        let of = event.replaces.as_deref().or(claimed);
+        of.is_some_and(|id| self.deleted.contains(id))
+    }
+
     /// Whether `text`, `written` then, is no longer the current one.
     fn is_outdated(&self, text: &Shown<'_>, written: &Written) -> bool {
         text.replaces.is_some_and(|id| self.deleted.contains(id))
@@ -2883,9 +2893,14 @@ async fn messages_of(
     use futures::StreamExt as _;
     let ids: HashSet<(String, String, bool)> = hits
         .iter()
-        .filter_map(|hit| {
+        .flat_map(|hit| {
             let is_edit = hit.replaces.is_some();
-            Some((hit.room_id.clone(), message_of(hit)?.clone(), is_edit))
+            let claimed = hit.claimed.iter().map(|id| (id, true));
+            message_of(hit)
+                .map(|id| (id, is_edit))
+                .into_iter()
+                .chain(claimed)
+                .map(|(id, is_edit)| (hit.room_id.clone(), id.clone(), is_edit))
         })
         .collect();
     let asked: Vec<_> = ids
@@ -2934,7 +2949,8 @@ fn current_hit(
     let its = |room: &Room, message: &ReadEvent| {
         room.room_id().as_str() == hit.room_id && message.event_id.as_ref() == of
     };
-    if corrections.is_forged(&hit) {
+    let claimed = hit.claimed.as_ref();
+    if corrections.is_forged(&hit) || claimed.is_some_and(|id| corrections.deleted.contains(id)) {
         return None;
     }
     if !corrections.is_outdated(&shown_hit(&hit), &hit.written) {
@@ -3017,6 +3033,7 @@ fn hits_among(
     read.retain(|event| {
         let text = shown_event(event);
         !corrections.is_outdated(&text, &written(event.event.as_ref(), &text))
+            && !corrections.is_of_deleted(event)
     });
     let hits = without_corrections(read, shown_event)
         .into_iter()
@@ -3053,6 +3070,7 @@ fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
         suspicious: event.suspicious || any_suspicious([room_name.as_deref()]).is_some(),
         room_name,
         decrypted: event.status == "decrypted",
+        claimed: None,
         literal: true,
     }
 }
@@ -4248,6 +4266,7 @@ async fn corrected_message(
     ),
     NoMessage,
 > {
+    know_encryption(room).await;
     let mut event = room
         .event(&event_id, None)
         .await
@@ -4819,6 +4838,7 @@ impl MatrixMcpService {
             let is_newest = params.from.is_none()
                 && matches!(params.direction, ReadMessagesDirection::Backward);
             let events = if is_newest {
+                know_encryption(&room).await;
                 read_events_from_chunk(sealed(&room, messages.chunk))
             } else {
                 read_current(&room, messages.chunk).await
@@ -8861,6 +8881,15 @@ impl MatrixMcpService {
             // Then the count is only of what is left out below, such as deleted messages.
             let are_all = room_events.results.len() < limit && room_events.next_batch.is_none();
 
+            let named = room_events.results.iter().filter_map(|found| {
+                let id = found.result.as_ref()?.get_field::<OwnedRoomId>("room_id");
+                client.get_room(&id.ok()??)
+            });
+            let named: HashMap<_, _> = named
+                .map(|room| (room.room_id().to_owned(), room))
+                .collect();
+            futures::future::join_all(named.values().map(know_encryption)).await;
+
             let words = query_words(&params.query);
             // Map each SearchResult to a SearchHit. Audit envelope only —
             // query terms and hit bodies are never written to the audit log.
@@ -8927,6 +8956,7 @@ impl MatrixMcpService {
                         suspicious: suspicious || any_suspicious([room_name.as_deref()]).is_some(),
                         room_name,
                         decrypted: false,
+                        claimed: claimed(&raw_val).map(str::to_owned),
                         literal: has_words(&raw_val, &words),
                         written: Written::default(),
                     };
@@ -8998,13 +9028,13 @@ impl MatrixMcpService {
             let mut results = both(hits, encrypted.hits, limit);
             // The homeserver names the room of what it found, so its word is not enough.
             for hit in results.iter_mut().filter(|hit| !hit.decrypted) {
-                let of = hit.replaces.take();
-                hit.replaces = of.filter(|of| {
-                    asked.messages.iter().any(|(room, message)| {
-                        let is_there = room.room_id().as_str() == hit.room_id;
-                        is_there && message.event_id.as_ref() == Some(of)
-                    })
+                let Some(of) = &hit.replaces else { continue };
+                let is_there = asked.messages.iter().any(|(room, message)| {
+                    room.room_id().as_str() == hit.room_id && message.event_id.as_ref() == Some(of)
                 });
+                if !is_there {
+                    (hit.replaces, hit.edit_unreadable) = (None, Some(true));
+                }
             }
             let count = results.len();
             let res = structured_result(&SearchMessagesResult {
@@ -11719,11 +11749,8 @@ fn listed(mut events: Vec<ReadEvent>) -> Vec<ReadEvent> {
     }
     events = without_forged(events);
     // The homeserver keeps the corrections of a deleted message.
-    let deleted = Corrections::of(&events).deleted;
-    events.retain(|event| {
-        let of = event.replaces.as_ref();
-        !of.is_some_and(|id| deleted.contains(id))
-    });
+    let corrections = Corrections::of(&events);
+    events.retain(|event| !corrections.is_of_deleted(event));
     for event in &mut events {
         without_repeats(event);
         event.event.iter_mut().for_each(cut_all);
@@ -11767,6 +11794,15 @@ pub fn sealed(room: &Room, chunk: Vec<TimelineEvent>) -> Vec<TimelineEvent> {
     chunk.into_iter().map(without_claims).collect()
 }
 
+/// Asks whether `room` is encrypted if no sync has told that yet. Before [`sealed`]: until
+/// then a room counts as open.
+pub async fn know_encryption(room: &Room) {
+    if room.encryption_state().is_unknown() {
+        let asked = room.latest_encryption_state();
+        let _ = tokio::time::timeout(Duration::from_secs(3), asked).await;
+    }
+}
+
 /// [`sealed`] for one event of an encrypted room.
 fn without_claims(mut event: TimelineEvent) -> TimelineEvent {
     if !is_encrypted(&event)
@@ -11780,15 +11816,36 @@ fn without_claims(mut event: TimelineEvent) -> TimelineEvent {
     event
 }
 
+/// Where [`drop_claims`] keeps the id of the message that a correction in clear names. Only
+/// to leave the correction out when that message was deleted.
+const CLAIMED: &str = "mcp.corrects";
+
+fn claimed(event: &serde_json::Value) -> Option<&str> {
+    event["unsigned"][CLAIMED].as_str()
+}
+
 /// [`sealed`] for the JSON of an event in clear.
 fn drop_claims(value: &mut serde_json::Value) {
-    let is_correction = replaced_event(&value["content"]).is_some();
-    if is_correction
-        && value["type"] != "m.room.encrypted"
-        && let Some(content) = value["content"].as_object_mut()
+    let of = replaced_event(&value["content"]).map(|id| id.to_string());
+    let says_encrypted = value["type"] == "m.room.encrypted";
+    if let Some(content) = value.get_mut("content").and_then(|of| of.as_object_mut()) {
+        if says_encrypted {
+            // It is not, so nothing in it can be trusted.
+            content.clear();
+        } else if of.is_some() {
+            content.remove("m.new_content");
+            content.remove("m.relates_to");
+        }
+    }
+    if let Some(event) = value.as_object_mut()
+        && let Some(of) = of
     {
-        content.remove("m.new_content");
-        content.remove("m.relates_to");
+        let unsigned = event
+            .entry("unsigned")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(unsigned) = unsigned.as_object_mut() {
+            unsigned.insert(CLAIMED.to_owned(), of.into());
+        }
     }
     let sent = value.pointer_mut("/unsigned/m.relations/m.replace");
     if let Some(sent) = sent.filter(|sent| sent["type"] != "m.room.encrypted") {
@@ -11827,7 +11884,14 @@ fn drop_relations(
         };
         if sent["type"] != "m.room.encrypted" && !is_sure(location) {
             relation.remove(name);
-        } else if let Some(within) = sent.get_mut("unsigned").and_then(|u| u.as_object_mut()) {
+            continue;
+        }
+        if sent["type"] == "m.room.encrypted"
+            && let Some(content) = sent.get_mut("content").and_then(|of| of.as_object_mut())
+        {
+            content.retain(|name, _| OUTSIDE.contains(&name.as_str()));
+        }
+        if let Some(within) = sent.get_mut("unsigned").and_then(|of| of.as_object_mut()) {
             within.remove("m.relations");
         }
     }
@@ -11841,12 +11905,12 @@ fn was_open(event: &ReadEvent) -> bool {
 }
 
 /// Whether `event` was encrypted, also if it was deleted since.
-pub fn was_encrypted(event: &TimelineEvent) -> bool {
+fn was_encrypted(event: &TimelineEvent) -> bool {
     let kind = event.raw().get_field::<String>("type");
     is_encrypted(event) || kind.is_ok_and(|kind| kind.as_deref() == Some("m.room.encrypted"))
 }
 
-const fn is_encrypted(event: &TimelineEvent) -> bool {
+pub const fn is_encrypted(event: &TimelineEvent) -> bool {
     use matrix_sdk::deserialized_responses::TimelineEventKind::PlainText;
     !matches!(event.kind, PlainText { .. })
 }
@@ -12098,8 +12162,8 @@ fn edits_until() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_secs(3)
 }
 
-/// The newest encrypted corrections of `event` by its own sender. `None` if `room` did not tell
-/// by `until`, or lists too many of others.
+/// The newest encrypted corrections of `event` by its own sender. `None` if `room` did not
+/// tell by `until`, or lists too many of others.
 async fn hidden_edits(
     room: Room,
     event: TimelineEvent,
@@ -12127,14 +12191,15 @@ async fn hidden_edits(
     None
 }
 
-/// `chunk` as it counts ([`sealed`]), and after it the corrections that the homeserver did not send along. Also
-/// the ids of the messages for which that could not be found out.
+/// `chunk` as it counts ([`sealed`]), and after it the corrections that the homeserver did
+/// not send along. Also the ids of the messages for which that could not be found out.
 async fn with_hidden_edits(
     room: &Room,
     chunk: Vec<TimelineEvent>,
     until: tokio::time::Instant,
 ) -> (Vec<TimelineEvent>, HashSet<String>) {
     use futures::StreamExt as _;
+    know_encryption(room).await;
     let mut chunk = sealed(room, chunk);
     let mut unsure = HashSet::new();
     if !room.encryption_state().is_encrypted() {
@@ -14372,6 +14437,32 @@ mod tests {
         let listed = super::listed(read);
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[1].replaces.as_deref(), Some("$a"));
+        // The message was deleted: its correction goes too.
+        let mut gone = original.clone();
+        gone["content"] = serde_json::json!({});
+        gone["unsigned"]["redacted_because"] = serde_json::json!({"sender": "@a:example.org"});
+        let read =
+            read_events_from_chunk(sealed(vec![forged_one(), received(&gone, false)]).collect());
+        let ids: Vec<_> = super::listed(read)
+            .into_iter()
+            .map(|e| e.event_id)
+            .collect();
+        assert_eq!(ids, [Some("$a".to_owned())]);
+        // One in clear that says it is encrypted takes the place of no other.
+        let mut dark = message_at("$d", 4, "at ten", Some("$a"));
+        dark["type"] = "m.room.encrypted".into();
+        let chunk = vec![received(&dark, false), genuine.clone()];
+        let read = super::listed(read_events_from_chunk(sealed(chunk).collect()));
+        assert_eq!((read.len(), &read[0].replaces), (2, &None));
+        assert!(!format!("{read:?}").contains("at ten"));
+        let mut with_dark = original.clone();
+        with_dark["unsigned"]["m.relations"]["m.replace"] = dark;
+        for encrypted in [true, false] {
+            let read = sealed(vec![received(&with_dark, encrypted)]).collect();
+            let read = read_events_from_chunk(read);
+            assert_eq!(read[0].edit_unreadable, Some(true));
+            assert!(!format!("{read:?}").contains("at ten"));
+        }
         // One in clear within the encrypted one that comes along.
         let mut nested = serde_json::json!({"unsigned": {"m.relations": {"m.replace": {
             "type": "m.room.encrypted", "unsigned": {"m.relations": {"m.replace": forged}},
@@ -14519,6 +14610,13 @@ mod tests {
         assert_eq!((shown.len(), unreadable), (2, 0));
         assert!(shown[0].0 == "$f" && shown[0].1.is_none());
         assert!(shown[1].0 == "$a" && shown[1].2.contains("at six"));
+
+        // The message was deleted: its correction in clear goes too.
+        let mut gone = message_at("$a", 1, "", None);
+        gone["content"] = serde_json::json!({});
+        gone["unsigned"]["redacted_because"] = serde_json::json!({"sender": "@a:example.org"});
+        let chunk = vec![received(&forged, false), received(&gone, false)];
+        assert!(super::hits_among(&room, chunk, &words).0.is_empty());
     }
 
     #[tokio::test]

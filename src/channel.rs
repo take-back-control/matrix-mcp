@@ -1016,6 +1016,7 @@ async fn replay_room(
         return 0;
     };
 
+    crate::mcp::know_encryption(room).await;
     let read = crate::mcp::read_events_from_chunk(crate::mcp::sealed(room, messages.chunk));
     // Before any is left out: the receipt can be on one of those.
     let (new_ids, truncated) = unseen_ids(&read, watermark.as_ref().map(|id| id.as_str()));
@@ -1741,15 +1742,22 @@ async fn resolve_reply(
     let Ok(event_id) = target.parse::<matrix_sdk::ruma::OwnedEventId>() else {
         return ReplyRef::unresolved(target);
     };
-    // What this device received counts before what the homeserver answers now.
-    let Ok(fetched) = room.load_or_fetch_event(&event_id, None).await else {
+    let encrypted = room.encryption_state().is_encrypted();
+    let fetched = if encrypted {
+        // What this device received counts before what the homeserver answers now.
+        room.load_or_fetch_event(&event_id, None).await
+    } else {
+        // It can have been deleted since.
+        room.event(&event_id, None).await
+    };
+    let Ok(fetched) = fetched else {
         // Not in the timeline we can see, redacted, or undecryptable. All
         // three are "we cannot say", and the session is told that rather than
         // told nothing.
         debug!(room = %room.room_id(), event = %target, "channel: could not resolve a reply target");
         return ReplyRef::unresolved(target);
     };
-    if room.encryption_state().is_encrypted() && !crate::mcp::was_encrypted(&fetched) {
+    if encrypted && !crate::mcp::is_encrypted(&fetched) {
         // Anybody on the way can have written it, and the reply would vouch for it.
         return ReplyRef::unresolved(target);
     }
@@ -2158,6 +2166,7 @@ async fn push_message(
     // future prompt into a room he controls.
     registry.remember_room(route, room.room_id().as_str()).await;
 
+    crate::mcp::know_encryption(room).await;
     let (mut msgtype, mut replaces) = live_delivery(&ev.content);
     if !encrypted && room.encryption_state().is_encrypted() {
         // It corrects nothing, as in `sealed`: a message of its own.
