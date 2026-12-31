@@ -1023,7 +1023,7 @@ async fn replay_room(
     // Before the watermark cut: a message the session has seen says as well what of the
     // rest is a copy.
     let mut decoded = crate::mcp::without_forged(read);
-    crate::mcp::leave_out_deleted(&mut decoded);
+    crate::mcp::leave_out_all_deleted(room, &mut decoded).await;
 
     // Everything this walk already fetched, so a reply to a message inside the
     // same window is quoted without a second round trip. Built before the

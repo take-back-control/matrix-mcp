@@ -23,6 +23,11 @@ pub fn status(code: u16) -> String {
         500..=599 => {
             format!("{SERVER} had an internal error (HTTP {code}); if it stays, its logs say more")
         }
+        // A homeserver gives its reason with these.
+        401 | 403 => format!(
+            "something before {SERVER}, such as a proxy, refused this (HTTP {code}); the person who \
+             runs it can say why"
+        ),
         _ => format!("{SERVER} answered with HTTP {code}"),
     }
 }
@@ -168,7 +173,7 @@ fn reason(error: &HttpError) -> Option<String> {
                     Some(_) => None,
                     None => Some(match error.status_code.as_u16() {
                         // The proxy gave up; the homeserver may have gone on.
-                        code @ (502 | 504) => format!("{}. {CHECK_FIRST}", status(code)),
+                        code @ (500 | 502 | 504) => format!("{}. {CHECK_FIRST}", status(code)),
                         code => status(code),
                     }),
                 }
