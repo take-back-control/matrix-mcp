@@ -327,6 +327,9 @@ first).
 `latest_*` is the newest message, sticker, poll or call. `latest_unreadable`
 appears when this device has no key for it, and `note` then says what to do.
 Otherwise `latest_text` has the first 200 characters of its current text.
+`latest_unencrypted` is `true` when that text came without encryption although
+the room is encrypted: the homeserver can have written it in the name of
+`latest_sender`. `search_messages` marks such a hit with `unencrypted`.
 
 `unread_messages` and `total_unread_messages` are lower limits: there can be
 more unread messages, not fewer.

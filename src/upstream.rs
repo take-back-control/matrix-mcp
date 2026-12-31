@@ -23,11 +23,6 @@ pub fn status(code: u16) -> String {
         500..=599 => {
             format!("{SERVER} had an internal error (HTTP {code}); if it stays, its logs say more")
         }
-        // A homeserver gives its reason with these.
-        401 | 403 => format!(
-            "something before {SERVER}, such as a proxy, refused this (HTTP {code}); the person who \
-             runs it can say why"
-        ),
         _ => format!("{SERVER} answered with HTTP {code}"),
     }
 }
@@ -169,9 +164,18 @@ fn reason(error: &HttpError) -> Option<String> {
             FromHttpResponseError::Server(UiaaResponse::MatrixError(error)) => {
                 match error.error_kind() {
                     Some(ErrorKind::LimitExceeded(_)) => Some(status(429)),
+                    // "Internal server error" is all that it says with this.
+                    Some(ErrorKind::Unknown) if error.status_code.as_u16() == 500 => {
+                        Some(format!("{}. {CHECK_FIRST}", status(500)))
+                    }
                     // The homeserver gave its own reason.
                     Some(_) => None,
                     None => Some(match error.status_code.as_u16() {
+                        // A homeserver gives its reason with these.
+                        code @ (401 | 403) => format!(
+                            "something before {SERVER}, such as a proxy, refused this (HTTP \
+                             {code}); the person who runs it can say why"
+                        ),
                         // The proxy gave up; the homeserver may have gone on.
                         code @ (500 | 502 | 504) => format!("{}. {CHECK_FIRST}", status(code)),
                         code => status(code),
@@ -214,6 +218,7 @@ mod tests {
             (500, "logs"),
             (503, "not available"),
             (507, "no space"),
+            (403, "answered with HTTP 403"),
             (418, "418"),
         ] {
             assert!(status(code).contains(word), "{}", status(code));
@@ -253,6 +258,12 @@ mod tests {
             (502, "<html>nginx</html>", "not available right now"),
             (504, "<html>nginx</html>", "check whether it did"),
             (503, "<html>nginx</html>", "not available right now"),
+            (403, "<html>nginx</html>", "such as a proxy"),
+            (
+                500,
+                r#"{"errcode":"M_UNKNOWN","error":"Internal server error"}"#,
+                "check whether it did",
+            ),
             (
                 403,
                 r#"{"errcode":"M_FORBIDDEN","error":"no"}"#,
