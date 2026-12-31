@@ -24,6 +24,12 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 - Lists show only the current text of a corrected message. Before, `event` had the outdated one beside it.
 - `set_account_data` names `set_room_notifications` for notifications.
 
+### Fixed
+
+- A message written before its room was encrypted shows the text of a later correction, in `read_message`, `read_recent_messages`, `read_thread` and `search_messages`. It showed the old text.
+- `search_messages` no longer finds the corrections of a deleted message.
+- `admin_get_power_levels` says which level each action needs, in `needed`.
+
 ## [0.14.0] - 2026-12-30
 
 ### Before you upgrade
