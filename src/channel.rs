@@ -1016,20 +1016,23 @@ async fn replay_room(
         return 0;
     };
 
-    let read = crate::mcp::read_events_from_chunk(messages.chunk);
+    let read = crate::mcp::read_events_from_chunk(crate::mcp::sealed(room, messages.chunk));
     // Before any is left out: the receipt can be on one of those.
     let (new_ids, truncated) = unseen_ids(&read, watermark.as_ref().map(|id| id.as_str()));
-    // Before the watermark cut: a message the session has seen says as well whether
-    // its correction had to be encrypted.
-    let until = tokio::time::Instant::now() + TARGET_TIME;
-    let decoded = crate::mcp::settled(room, read, until).await;
+    // Before the watermark cut: a message the session has seen says as well what of the
+    // rest is a copy.
+    let decoded = crate::mcp::without_forged(read);
 
     // Everything this walk already fetched, so a reply to a message inside the
     // same window is quoted without a second round trip. Built before the
     // watermark cut on purpose: the message being replied to is usually one
     // the session has already seen and acknowledged, which is precisely the
     // half the cut removes.
-    let quotable = quotable_from(&decoded, room.room_id().as_str());
+    let quotable = quotable_from(
+        &decoded,
+        room.room_id().as_str(),
+        room.encryption_state().is_encrypted(),
+    );
 
     let mut unseen: Vec<_> = decoded
         .into_iter()
@@ -1448,13 +1451,20 @@ fn is_replayed_verdict(event: &crate::mcp::ReadEvent) -> bool {
 /// often from someone not on the allowlist — our own identity, or a third
 /// person. What that costs is handled where the quotation is built rather
 /// than by refusing to look the message up.
+///
+/// In an `encrypted` room not what came in clear: anybody on the way can have written
+/// it, and the reply would vouch for it.
 fn quotable_from(
     decoded: &[crate::mcp::ReadEvent],
     room_id: &str,
+    encrypted: bool,
 ) -> HashMap<String, (String, Option<String>)> {
     let mut quotable: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
     for e in decoded {
+        if encrypted && e.status == "plaintext" {
+            continue;
+        }
         let (Some(id), Some(sender)) = (e.event_id.clone(), e.sender.clone()) else {
             continue;
         };
@@ -2072,40 +2082,6 @@ async fn handled_as_verdict(
     true
 }
 
-/// How long a live correction waits for the message that it names.
-const TARGET_TIME: Duration = Duration::from_secs(5);
-
-/// What a correction in clear can be, by the message that it names.
-#[derive(Debug, PartialEq, Eq)]
-enum InClear {
-    /// The room has no encryption.
-    Allowed,
-    /// It was encrypted, so anybody on the way can have written the correction.
-    Forged,
-    /// It is not known to have been encrypted. The text goes out as a message of its
-    /// own: the homeserver can add such a one anyway, and it withdraws nothing.
-    Unknown,
-}
-
-fn in_clear(target: Option<&matrix_sdk::deserialized_responses::TimelineEvent>) -> InClear {
-    match target {
-        Some(target) if crate::mcp::was_encrypted(target) => InClear::Forged,
-        // Also one in clear: the homeserver chooses its answer.
-        _ => InClear::Unknown,
-    }
-}
-
-async fn correction_in_clear(room: &Room, target: &str) -> InClear {
-    if !room.encryption_state().is_encrypted() {
-        return InClear::Allowed;
-    }
-    let Ok(id) = target.parse::<matrix_sdk::ruma::OwnedEventId>() else {
-        return InClear::Unknown;
-    };
-    let asked = tokio::time::timeout(TARGET_TIME, room.load_or_fetch_event(&id, None)).await;
-    in_clear(asked.ok().and_then(Result::ok).as_ref())
-}
-
 async fn push_message(
     registry: &ChannelRegistry,
     client: &Client,
@@ -2182,19 +2158,10 @@ async fn push_message(
     // future prompt into a room he controls.
     registry.remember_room(route, room.room_id().as_str()).await;
 
-    let (msgtype, mut replaces) = live_delivery(&ev.content);
-    if let Some(target) = replaces.take_if(|_| !encrypted) {
-        match correction_in_clear(room, &target).await {
-            InClear::Allowed => replaces = Some(target),
-            InClear::Unknown => {}
-            InClear::Forged => {
-                warn!(
-                    mxid = %mxid, room = %room.room_id(), event = %ev.event_id,
-                    "channel: skipped, a correction in clear of an encrypted message"
-                );
-                return;
-            }
-        }
+    let (mut msgtype, mut replaces) = live_delivery(&ev.content);
+    if !encrypted && room.encryption_state().is_encrypted() {
+        // It corrects nothing, as in `sealed`: a message of its own.
+        (msgtype, replaces) = (&ev.content.msgtype, None);
     }
 
     let Some(carried) = carried_of_live(msgtype) else {
@@ -2320,19 +2287,17 @@ mod tests {
     }
 
     #[test]
-    fn a_live_correction_in_clear_is_compared_with_its_message() {
-        use matrix_sdk::deserialized_responses::TimelineEvent;
-        let sent = |kind: &str| {
-            let event = serde_json::json!({
-                "type": kind, "event_id": "$m", "sender": "@a:example.com", "content": {},
-            });
-            let raw = matrix_sdk::ruma::serde::Raw::new(&event).unwrap();
-            TimelineEvent::from_plaintext(raw.cast_unchecked())
+    fn an_encrypted_room_quotes_nothing_that_came_in_clear() {
+        let of = |status| crate::mcp::ReadEvent {
+            event_id: Some(format!("${status}")),
+            sender: Some("@a:example.com".to_owned()),
+            status,
+            ..read_event(&serde_json::json!({"body": "yes"}))
         };
-        assert_eq!(in_clear(None), InClear::Unknown);
-        assert_eq!(in_clear(Some(&sent("m.room.message"))), InClear::Unknown);
-        // Deleted since, so there is nothing left to decrypt.
-        assert_eq!(in_clear(Some(&sent("m.room.encrypted"))), InClear::Forged);
+        let read = [of("plaintext"), of("decrypted")];
+        assert_eq!(quotable_from(&read, "!r:example.com", false).len(), 2);
+        let quotable = quotable_from(&read, "!r:example.com", true);
+        assert_eq!(quotable.keys().collect::<Vec<_>>(), ["$decrypted"]);
     }
 
     #[test]
@@ -2794,7 +2759,11 @@ mod tests {
         // reply answers something and who wrote it, and does not get a body
         // it was never owed. Reporting it as unresolvable would say we could
         // not find it, which is untrue and would send the session looking.
-        let map = quotable_from(&[event_with("$v", 1, &text("no qmzkd"))], "!r:example.com");
+        let map = quotable_from(
+            &[event_with("$v", 1, &text("no qmzkd"))],
+            "!r:example.com",
+            false,
+        );
         assert_eq!(
             map.get("$v").map(|(s, b)| (s.as_str(), b.is_none())),
             Some(("@a:example.com", true)),
@@ -2812,7 +2781,7 @@ mod tests {
         let a = event_with("$dup", 1, &text("the real one"));
         let mut b = event_with("$dup", 2, &text("the forgery"));
         b.sender = Some("@blocked:evil.example".to_owned());
-        let map = quotable_from(&[a, b], "!r:example.com");
+        let map = quotable_from(&[a, b], "!r:example.com", false);
         assert!(!map.contains_key("$dup"), "a colliding id stayed quotable");
 
         // The control: a batch with no collision is still quotable, or the
@@ -2823,6 +2792,7 @@ mod tests {
                 event_with("$b", 2, &text("two")),
             ],
             "!r:example.com",
+            false,
         );
         assert_eq!(map.len(), 2);
         assert_eq!(map["$a"].1.as_deref(), Some("one"));
