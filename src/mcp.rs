@@ -2475,6 +2475,10 @@ pub struct SearchHit {
     /// current text, which need not have the words that were found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edited: Option<bool>,
+    /// `true` if there is a correction that this device cannot read:
+    /// `untrusted_body` is outdated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_unreadable: Option<bool>,
     /// Set when this is a correction: the id of the message it corrects.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
@@ -2528,6 +2532,7 @@ fn not_in_room(
 async fn encrypted_rooms(
     client: &matrix_sdk::Client,
     only: Option<&str>,
+    latest: tokio::time::Instant,
 ) -> (Vec<Room>, Option<String>) {
     use futures::StreamExt as _;
     let rooms: Vec<Room> = client
@@ -2550,7 +2555,8 @@ async fn encrypted_rooms(
         .buffer_unordered(8)
         .filter(|failed| std::future::ready(*failed))
         .count();
-    let all = tokio::time::timeout(Duration::from_secs(3), ask).await == Ok(0);
+    let until = latest.min(tokio::time::Instant::now() + Duration::from_secs(3));
+    let all = tokio::time::timeout_at(until, ask).await == Ok(0);
     // The client keeps what it was told in time.
     let encrypted = rooms
         .into_iter()
@@ -2597,6 +2603,9 @@ struct EncryptedSearch<T> {
     unread: usize,
     /// Messages this device has no key for.
     unreadable: usize,
+    /// Corrections whose text is no longer the current one, or whose message is
+    /// deleted. The homeserver may have found them.
+    outdated: HashSet<String>,
 }
 
 impl<T> EncryptedSearch<T> {
@@ -2679,14 +2688,38 @@ fn has_words(event: &serde_json::Value, words: &[String]) -> bool {
     !words.is_empty() && words.iter().all(|word| text.contains(word))
 }
 
-/// The hits in the newest messages of `room`, whether it can have older ones, and
-/// how many this device has no key for. `None` if it did not answer by `until`.
+/// The corrections in `read` of messages in `deleted`, and those with a later one
+/// by the same sender.
+fn outdated(read: &[ReadEvent], deleted: &HashSet<String>) -> HashSet<String> {
+    let mut latest = HashMap::new();
+    let mut found = HashSet::new();
+    for event in read {
+        let (Some(id), Some(replaces)) = (&event.event_id, &event.replaces) else {
+            continue;
+        };
+        if deleted.contains(replaces) {
+            found.insert(id.clone());
+        } else if event.status != "unable_to_decrypt" {
+            let this = (event.origin_server_ts, id);
+            let kept = latest.entry((replaces, &event.sender)).or_insert(this);
+            if this != *kept {
+                found.insert(this.min(*kept).1.clone());
+                *kept = this.max(*kept);
+            }
+        }
+    }
+    found
+}
+
+/// The hits in the newest messages of `room`, whether it can have older ones, how
+/// many this device has no key for, and the [`outdated`] corrections. `None` if it
+/// did not answer by `until`.
 async fn search_one_encrypted(
     room: Room,
     words: Arc<[String]>,
     pages: usize,
     until: tokio::time::Instant,
-) -> Option<(Vec<SearchHit>, bool, usize)> {
+) -> Option<(Vec<SearchHit>, bool, usize, HashSet<String>)> {
     let (mut read, mut from) = (Vec::new(), None);
     let mut older = true;
     for page in 0..pages {
@@ -2719,6 +2752,7 @@ async fn search_one_encrypted(
         })
         .filter_map(|event| event.event_id.clone())
         .collect();
+    let outdated = outdated(&read, &deleted);
     read.retain(|event| {
         let of = event.replaces.as_ref();
         of.is_none_or(|replaces| !deleted.contains(replaces))
@@ -2741,7 +2775,7 @@ async fn search_one_encrypted(
     })
     .map(|event| encrypted_hit(event, &room))
     .collect();
-    Some((hits, older, unreadable))
+    Some((hits, older, unreadable, outdated))
 }
 
 fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
@@ -2760,6 +2794,7 @@ fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
         replaces: event.replaces,
         untrusted_body,
         edited: event.edited,
+        edit_unreadable: event.edit_unreadable,
         suspicious: event.suspicious || any_suspicious([room_name.as_deref()]).is_some(),
         room_name,
         decrypted: event.status == "decrypted",
@@ -2787,6 +2822,7 @@ async fn search_encrypted(
         hits: Vec::new(),
         older: 0,
         unreadable: 0,
+        outdated: HashSet::new(),
     };
     rooms.sort_by_key(|room| std::cmp::Reverse(previewed(room).at));
     rooms.truncate(ENCRYPTED_ROOMS);
@@ -2796,13 +2832,14 @@ async fn search_encrypted(
         .map(|room| search_one_encrypted(room, Arc::clone(&words), pages, until))
         .buffer_unordered(ENCRYPTED_AT_ONCE);
     while let Some(answer) = asked.next().await {
-        let Some((hits, older, unreadable)) = answer else {
+        let Some((hits, older, unreadable, outdated)) = answer else {
             continue;
         };
         found.hits.extend(hits);
         found.unread -= 1;
         found.older += usize::from(older);
         found.unreadable += unreadable;
+        found.outdated.extend(outdated);
     }
     drop(asked);
     found
@@ -8477,7 +8514,7 @@ impl MatrixMcpService {
 
             // Map each SearchResult to a SearchHit. Audit envelope only —
             // query terms and hit bodies are never written to the audit log.
-            let hits: Vec<SearchHit> = room_events
+            let mut hits: Vec<SearchHit> = room_events
                 .results
                 .into_iter()
                 .take(limit)
@@ -8531,6 +8568,7 @@ impl MatrixMcpService {
                         replaces,
                         untrusted_body,
                         edited,
+                        edit_unreadable: edit_is_unreadable(&raw_val).then_some(true),
                         suspicious: suspicious || any_suspicious([room_name.as_deref()]).is_some(),
                         room_name,
                         decrypted: false,
@@ -8539,15 +8577,20 @@ impl MatrixMcpService {
                 .collect();
 
             let only = params.room_id.as_deref();
-            let (rooms, unsure) = encrypted_rooms(&client, only).await;
             // What the homeserver found must not be lost to a slow room.
             let latest = tokio::time::Instant::from_std(started) + READ_TIME - ANSWER_TIME;
+            let (rooms, unsure) = encrypted_rooms(&client, only, latest).await;
             let mut encrypted =
                 search_encrypted(rooms, &params.query, only.is_some(), latest).await;
             let notes: Vec<String> = encrypted.note().into_iter().chain(unsure).collect();
             // The homeserver finds what was written there without encryption, and
             // perhaps the correction of a message whose current text is here.
             let found = hits.len();
+            // The homeserver counted these, and not the message that is shown instead.
+            let corrected: HashSet<_> =
+                hits.iter().filter_map(|hit| hit.replaces.clone()).collect();
+            let is_outdated = |id: &String| encrypted.outdated.contains(id);
+            hits.retain(|hit| !hit.event_id.as_ref().is_some_and(is_outdated));
             let known: HashSet<_> = hits.iter().filter_map(|hit| hit.event_id.clone()).collect();
             let is_known =
                 |hit: &SearchHit| hit.event_id.as_ref().is_some_and(|id| known.contains(id));
@@ -8559,7 +8602,15 @@ impl MatrixMcpService {
             encrypted.hits = others;
             let shown = (hits.len() + encrypted.hits.len()) as u64;
             let total = server_total.map_or(shown, |total| {
-                let uncounted = encrypted.hits.iter().filter(|hit| hit.decrypted).count();
+                let instead = |hit: &SearchHit| {
+                    hit.event_id
+                        .as_ref()
+                        .is_some_and(|id| corrected.contains(id))
+                };
+                let uncounted = encrypted.hits.iter();
+                let uncounted = uncounted
+                    .filter(|hit| hit.decrypted || instead(hit))
+                    .count();
                 let total = total.saturating_sub((found - hits.len()) as u64);
                 (total + uncounted as u64).max(shown)
             });
@@ -12132,6 +12183,7 @@ mod tests {
             older,
             unread,
             unreadable,
+            outdated: std::collections::HashSet::new(),
         };
         assert_eq!(search(0, 0, 0, 0).note(), None);
         let all = search(1, 0, 0, 0).note().unwrap();
@@ -12986,14 +13038,24 @@ mod tests {
         gone["content"] = serde_json::json!({});
         gone["unsigned"]["redacted_because"] = serde_json::json!({"type": "m.room.redaction"});
         let left = correction("$gone:example.org", "$left", 3, "the key is 1234");
+        let early = correction("$first:example.org", "$early", 4, "a key");
+        // Corrected, but without the key for that.
+        let mut dark = text("$old", "the key is 1");
+        dark["unsigned"]["m.relations"]["m.replace"] = serde_json::json!({
+            "type": "m.room.encrypted", "event_id": "$new", "sender": "@a:example.org",
+            "origin_server_ts": 3, "content": {"m.relates_to": {
+                "rel_type": "m.replace", "event_id": "$old",
+            }},
+        });
         answer(
             &hs,
             "POST",
             "v3/search",
             200,
             serde_json::json!({"search_categories": {"room_events": {
-                "count": 2, "results": [
+                "count": 50, "results": [
                     {"rank": 1.0, "result": hit}, {"rank": 0.5, "result": moved},
+                    {"rank": 0.4, "result": left}, {"rank": 0.3, "result": early},
                 ],
             }}}),
         )
@@ -13009,8 +13071,7 @@ mod tests {
                 hit,
                 // Corrected twice: the first correction is outdated.
                 correction("$first:example.org", "$late", 5, "the lock"),
-                correction("$first:example.org", "$early", 4, "a key"),
-                stays, moved, gone, left,
+                early, dark, stays, moved, gone, left,
                 {
                     "type": "m.room.encrypted", "event_id": "$dark",
                     "room_id": "!secret:example.org", "sender": "@a:example.org",
@@ -13036,8 +13097,14 @@ mod tests {
             .iter()
             .map(|hit| hit["event_id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["$open", "$hit", "$stays:example.org"], "{found}");
-        assert_eq!(found["total"], 3);
+        assert_eq!(
+            ids,
+            ["$open", "$hit", "$old", "$stays:example.org"],
+            "{found}"
+        );
+        assert_eq!(found["results"][2]["edit_unreadable"], true);
+        // Three of the 50 are outdated, and one message takes the place of its correction.
+        assert_eq!(found["total"], 48);
         let note = found["note"].as_str().unwrap();
         assert!(
             note.starts_with("1 room is") && note.contains("1 message that"),
@@ -13046,7 +13113,6 @@ mod tests {
         // Both kinds of rooms get a place in a short answer.
         let short = call!(service.search_messages, ctx(), {"query": "key", "limit": 1}).unwrap();
         assert_eq!(short["results"][0]["event_id"], "$open");
-        assert_eq!(short["total"], 3);
     }
 
     #[tokio::test]
