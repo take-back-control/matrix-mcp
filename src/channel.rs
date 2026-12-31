@@ -1021,7 +1021,8 @@ async fn replay_room(
     let (new_ids, truncated) = unseen_ids(&read, watermark.as_ref().map(|id| id.as_str()));
     // Before the watermark cut: a message the session has seen says as well whether
     // its correction had to be encrypted.
-    let decoded = crate::mcp::without_forged(read);
+    let until = tokio::time::Instant::now() + TARGET_TIME;
+    let decoded = crate::mcp::settled(room, read, until).await;
 
     // Everything this walk already fetched, so a reply to a message inside the
     // same window is quoted without a second round trip. Built before the
