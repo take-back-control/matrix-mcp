@@ -127,6 +127,8 @@ escaped. `suspicious` is true when the body looks like a prompt injection.
 For a message its sender corrected, `untrusted_body` has the current text and
 `edited` is `true`. Only `read_message` still has the first text, in `event`. The correction itself is
 an event of its own, with the id of that message in `replaces`.
+`unencrypted` is `true` when a text came without encryption although the room is
+encrypted: the homeserver can have written it in the name of `sender`.
 
 ---
 

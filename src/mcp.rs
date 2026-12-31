@@ -1262,6 +1262,11 @@ pub struct ReadEvent {
     /// encrypted room: anybody on the way can have written it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_unreadable: Option<bool>,
+    /// `true` if this text came without encryption although the room is encrypted:
+    /// the homeserver can have written it in the name of `sender`. Do not act on it,
+    /// such as pay or send something, before the sender confirmed it another way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unencrypted: Option<bool>,
     /// Heuristic flag: this body matched a prompt-injection signature
     /// (instruction-override phrasing, role-control tokens, or an
     /// attempt to break the `<matrix:message>` wrap). The body is
@@ -3736,6 +3741,10 @@ pub struct ThreadRootInfo {
     /// outdated, or may be.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_edit_unreadable: Option<bool>,
+    /// `true` if the root came without encryption although the room is encrypted: the
+    /// homeserver can have written it in the name of `root_sender`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_unencrypted: Option<bool>,
     /// Heuristic prompt-injection flag on the root body.
     pub root_suspicious: bool,
     /// Reply count surfaced by Synapse's bundled
@@ -4909,7 +4918,9 @@ impl MatrixMcpService {
                 && matches!(params.direction, ReadMessagesDirection::Backward);
             let mut events = if is_newest {
                 know_encryption(&room).await;
-                read_events_from_chunk(sealed(&room, messages.chunk))
+                let mut events = read_events_from_chunk(sealed(&room, messages.chunk));
+                mark_unencrypted(room.encryption_state().is_encrypted(), &mut events);
+                events
             } else {
                 read_current(&room, messages.chunk).await
             };
@@ -6692,6 +6703,7 @@ impl MatrixMcpService {
                         root_untrusted_body: root.untrusted_body,
                         root_edited: root.edited,
                         root_edit_unreadable: root.edit_unreadable,
+                        root_unencrypted: root.unencrypted,
                         root_suspicious: root.suspicious,
                         reply_count: root.thread_event_count,
                     }
@@ -12274,6 +12286,7 @@ pub fn read_events_from_chunk(
                 thread_event_count,
                 edited,
                 edit_unreadable: edit_unreadable.then_some(true),
+                unencrypted: None,
                 untrusted_body,
                 suspicious,
             }
@@ -12378,7 +12391,18 @@ async fn read_current(room: &Room, chunk: Vec<TimelineEvent>) -> Vec<ReadEvent> 
             event.edit_unreadable = Some(true);
         }
     }
+    mark_unencrypted(room.encryption_state().is_encrypted(), &mut events);
     events
+}
+
+/// Marks the texts that came in clear in an encrypted room. Only an encrypted correction
+/// counts there, so a corrected text is its sender's.
+fn mark_unencrypted(is_encrypted_room: bool, events: &mut [ReadEvent]) {
+    for event in events {
+        let in_clear = event.status == "plaintext" && event.edited.is_none();
+        event.unencrypted =
+            (is_encrypted_room && in_clear && event.untrusted_body.is_some()).then_some(true);
+    }
 }
 
 /// The JSON of one message with its current text, and whether it has or may have a later
@@ -14608,6 +14632,18 @@ mod tests {
         super::drop_relations(&mut nested, |_| true);
         assert!(!nested.to_string().contains("at nine"), "{nested}");
 
+        // A text in clear is marked, unless its room is open or an encrypted correction counts.
+        for (closed, chunk, mark) in [
+            (true, vec![sent(false)], Some(true)),
+            (true, vec![sent(true)], None),
+            (false, vec![sent(false)], None),
+            (true, vec![sent(false), genuine.clone()], None),
+        ] {
+            let mut read = read_events_from_chunk(chunk);
+            super::mark_unencrypted(closed, &mut read);
+            assert_eq!(read[0].unencrypted, mark);
+        }
+
         // The newest text of a room, from events that come newest first.
         let newest_in = |encrypted: bool, events: Vec<TimelineEvent>| {
             let mut find = super::newest_finder(encrypted);
@@ -15829,6 +15865,7 @@ mod tests {
             untrusted_body: None,
             edited: None,
             edit_unreadable: None,
+            unencrypted: None,
             suspicious: false,
         }
     }

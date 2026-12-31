@@ -91,6 +91,8 @@ function pollBox(poll, edited) {
       !poll.hidden && h("div", { class: "bar", "aria-hidden": "true" }, h("i", { style: { width: (poll.people > 0 ? 100 * a.votes / poll.people : 0) + "%" } })), a.votes > 0 && h("small", {}, voters(a))))),
     h("small", {}, facts.filter(Boolean).join(" · ")));
 }
+/** Under a message whose encrypted room says nothing about who wrote it. */
+const inClear = (e) => e.unencrypted && h("div", { class: "in" }, "Not encrypted, so the server could have written this.");
 function bubble(m, first) {
   const name = local(m.e.sender), threads = m.e.thread_event_count;
   return h("article", { class: "c" + (first ? " first" : "") }, h("div", {}, first && h("div", { class: "av", "aria-hidden": "true" }, initial(name))),
@@ -98,6 +100,7 @@ function bubble(m, first) {
       m.reply && h("div", { class: "re" }, (m.reply.e.sender || "Unknown sender") + ": " + flat(m.reply.text || m.reply.off || "")),
       m.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
       m.poll && !m.off ? pollBox(m.poll, m.edited) : h("div", { class: "say" + (m.off ? " off" : "") }, m.off || (m.kind ? `${m.kind}: ${m.text}` : m.emote ? `${name} ${m.text}` : m.text), m.edited && h("span", { class: "muted" }, " (edited)")),
+      !m.off && inClear(m.e),
       (m.reactions || threads > 0) && h("div", { class: "tags" }, [...(m.reactions || [])].map(([key, { size: n }]) => h("span", {}, n > 1 ? `${key} ${n}` : key)), threads > 0 && h("span", {}, `${threads} ${threads === 1 ? "reply" : "replies"} in thread`))));
 }
 function conversation(list) {
@@ -134,7 +137,7 @@ function hit(r) {
   return h("article", { class: "c first" }, h("div", { class: "av", "aria-hidden": "true" }, initial(name)), h("div", { style: { "min-width": "0" } },
     h("div", { class: "who" }, h("b", {}, name), h("small", {}, home(r.sender)), h("time", {}, short(r.origin_server_ts))),
     r.suspicious && h("div", {}, h("span", { class: "warn" }, "This message contains text that tries to give an AI assistant orders or to look like something else.")),
-    h("div", { class: "say" }, textOf(r) || "This message has no text."), h("div", { class: "in" }, "In " + (r.room_name || r.room_id))));
+    h("div", { class: "say" }, textOf(r) || "This message has no text."), inClear(r), h("div", { class: "in" }, "In " + (r.room_name || r.room_id))));
 }
 const more = (all) => all > state.shown && showMore(() => { state.shown += 50; draw(); });
 function draw() {

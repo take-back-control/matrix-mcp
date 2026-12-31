@@ -2402,6 +2402,7 @@ mod tests {
             untrusted_body: Some("wrapped fallback".to_owned()),
             edited: None,
             edit_unreadable: None,
+            unencrypted: None,
             suspicious: false,
         }
     }
@@ -3483,6 +3484,7 @@ mod tests {
             untrusted_body: None,
             edited: None,
             edit_unreadable: None,
+            unencrypted: None,
             suspicious: false,
         }
     }
