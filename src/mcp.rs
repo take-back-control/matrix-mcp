@@ -3077,7 +3077,7 @@ fn encrypted_hit(event: ReadEvent, room: &Room) -> SearchHit {
         unencrypted: (room.encryption_state().is_encrypted()
             && event.status == "plaintext"
             // Only an encrypted correction counts there, and its text is shown.
-            && (event.edited.is_none() || event.edit_unreadable.is_some()))
+            && event.edited.is_none())
         .then_some(true),
         decrypted: event.status == "decrypted",
         claimed,
@@ -3209,8 +3209,10 @@ const LATEST_TEXT_CHARS: usize = 200;
 impl Newest {
     /// `in_clear`: it came without encryption, in an encrypted room.
     fn marked(mut self, in_clear: bool) -> Self {
-        // Only an encrypted correction counts there, and its text is shown.
-        self.unencrypted = in_clear && self.raw.as_ref().and_then(latest_edit).is_none();
+        // Only an encrypted correction counts there. Its text is shown if it has one.
+        let raw = self.raw.as_ref();
+        let of_edit = raw.and_then(|raw| message_text(raw, latest_edit(raw)?));
+        self.unencrypted = in_clear && of_edit.is_none();
         self
     }
 
@@ -9060,9 +9062,6 @@ impl MatrixMcpService {
             );
             let of_asked = std::mem::take(&mut asked.corrections);
             encrypted.corrections.extend(of_asked);
-            encrypted
-                .leave_out_deleted(&client, limit, latest.min(edits_until()))
-                .await;
             let notes: Vec<String> = encrypted.note().into_iter().chain(unsure).collect();
             // The homeserver finds what was written there without encryption, and
             // perhaps the correction of a message whose current text is here.
@@ -9093,6 +9092,10 @@ impl MatrixMcpService {
                 .into_iter()
                 .partition(is_known);
             encrypted.hits = others;
+            // Last, so that nothing moves up that was not looked at.
+            encrypted
+                .leave_out_deleted(&client, limit, latest.min(edits_until()))
+                .await;
             let shown = (hits.len() + encrypted.hits.len()) as u64;
             let total = server_total.filter(|_| !are_all).map_or(shown, |total| {
                 let instead = |hit: &SearchHit| {
@@ -14637,6 +14640,12 @@ mod tests {
         let mut find = super::newest_finder(true);
         assert_eq!(find(&genuine), None);
         assert!(!find(&sent(false)).unwrap().unencrypted);
+        // A correction without a text, as that of a poll: the text in clear is shown.
+        let mut empty = message_at("$c", 2, "", Some("$a"));
+        empty["content"]["m.new_content"] = serde_json::json!({"poll": {}});
+        let mut find = super::newest_finder(true);
+        assert_eq!(find(&received(&empty, true)), None);
+        assert!(find(&sent(false)).unwrap().unencrypted);
         // No text: there may be a later one.
         assert_eq!(newest_in(true, vec![received(&with_edit, false)]), None);
     }
